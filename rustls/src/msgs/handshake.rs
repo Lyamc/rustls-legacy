@@ -776,8 +776,12 @@ impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
     }
 }
 
-pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
-    &[KeyExchangeAlgorithm::ECDHE, KeyExchangeAlgorithm::DHE];
+pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] = &[
+    KeyExchangeAlgorithm::ECDHE,
+    KeyExchangeAlgorithm::DHE,
+    #[cfg(feature = "legacy-tls12")]
+    KeyExchangeAlgorithm::RSA,
+];
 
 // We don't support arbitrary curves.  It's a terrible
 // idea and unnecessary attack surface.  Please,
@@ -842,6 +846,13 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
             DHE => Self::Dh(ClientDhParams::read(r)?),
+            #[cfg(feature = "legacy-tls12")]
+            RSA => {
+                // Opaque RSAES-PKCS1-v1_5 ciphertext; length-prefixed in TLS 1.2.
+                // Full support lands with the server handshake path.
+                let _ = r;
+                return Err(InvalidMessage::MissingKeyExchange);
+            }
         })
     }
 }
@@ -972,6 +983,10 @@ impl ServerKeyExchangeParams {
         match kx.group().key_exchange_algorithm() {
             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
             KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
+            #[cfg(feature = "legacy-tls12")]
+            KeyExchangeAlgorithm::RSA => {
+                unreachable!("static RSA has no ServerKeyExchange params")
+            }
         }
     }
 
@@ -996,6 +1011,8 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
             DHE => Self::Dh(ServerDhParams::read(r)?),
+            #[cfg(feature = "legacy-tls12")]
+            RSA => return Err(InvalidMessage::MissingKeyExchange),
         })
     }
 }

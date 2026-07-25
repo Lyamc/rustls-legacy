@@ -19,6 +19,9 @@ brotli = ["dep:brotli", "dep:brotli-decompressor"]
 log = ["dep:log"]
 webpki = ["dep:webpki"]
 zlib = ["dep:zlib-rs"]
+# FORK: static RSA key exchange + CBC+HMAC TLS 1.2 records (opt-in; not upstream).
+# Does not alter default cipher suite lists; see FORK.md.
+legacy-tls12 = []
 
 [dependencies]
 brotli = { workspace = true, optional = true }

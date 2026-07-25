@@ -197,6 +197,42 @@ impl ConnectionSecrets {
         })
     }
 
+    /// Derive connection secrets from a TLS 1.2 RSA-encrypted premaster secret
+    /// (static RSA key exchange). Requires `legacy-tls12`.
+    #[cfg(feature = "legacy-tls12")]
+    #[allow(dead_code)] // wired in server handshake phase
+    pub(crate) fn from_premaster(
+        premaster: &[u8; 48],
+        ems_seed: Option<hash::Output>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls12CipherSuite,
+    ) -> Self {
+        let (label, seed) = match ems_seed {
+            Some(seed) => ("extended master secret", Seed::Ems(seed)),
+            None => (
+                "master secret",
+                Seed::Randoms(join_randoms(&randoms.client, &randoms.server)),
+            ),
+        };
+
+        let mut master_secret = [0u8; 48];
+        suite.prf_provider.for_premaster(
+            &mut master_secret,
+            premaster,
+            label.as_bytes(),
+            seed.as_ref(),
+        );
+        let master_secret = Zeroizing::new(master_secret);
+        let master_secret_prf = suite.prf_provider.new_secret(&master_secret);
+
+        Self {
+            randoms,
+            suite,
+            master_secret,
+            master_secret_prf,
+        }
+    }
+
     pub(crate) fn new_resume(
         randoms: ConnectionRandoms,
         suite: &'static Tls12CipherSuite,
@@ -215,10 +251,14 @@ impl ConnectionSecrets {
     /// Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
-        // Make a key block, and chop it up.
-        // Note: we don't implement any ciphersuites with nonzero mac_key_len.
+        // Make a key block, and chop it up (RFC 5246 A.6 order).
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
+
+        // MAC keys are present for CBC+HMAC (`legacy-tls12`); AEAD suites use mac_key_len == 0.
+        let (client_write_mac, key_block) = key_block.split_at(shape.mac_key_len);
+        let (server_write_mac, key_block) = key_block.split_at(shape.mac_key_len);
+        let _ = (client_write_mac, server_write_mac); // used when CBC bulk is wired
 
         let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
@@ -240,6 +280,11 @@ impl ConnectionSecrets {
             ),
         };
 
+        debug_assert_eq!(
+            shape.mac_key_len, 0,
+            "CBC+HMAC cipher pairs require legacy bulk path (not yet wired)"
+        );
+
         (
             self.suite
                 .aead_alg
@@ -253,7 +298,8 @@ impl ConnectionSecrets {
     fn make_key_block(&self) -> Zeroizing<Vec<u8>> {
         let shape = self.suite.aead_alg.key_block_shape();
 
-        let len = (shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
+        let len = (shape.mac_key_len + shape.enc_key_len + shape.fixed_iv_len) * 2
+            + shape.explicit_nonce_len;
 
         let mut out = vec![0u8; len];
 
@@ -320,6 +366,8 @@ impl ConnectionSecrets {
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
 
+        let (_client_mac, key_block) = key_block.split_at(shape.mac_key_len);
+        let (_server_mac, key_block) = key_block.split_at(shape.mac_key_len);
         let (client_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (server_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (client_iv, key_block) = key_block.split_at(shape.fixed_iv_len);

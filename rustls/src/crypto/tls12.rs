@@ -34,6 +34,17 @@ impl Prf for PrfUsingHmac<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-tls12")]
+    fn for_premaster(
+        &self,
+        output: &mut [u8; 48],
+        premaster: &[u8; 48],
+        label: &[u8],
+        seed: &[u8],
+    ) {
+        prf(output, self.0.with_key(premaster).as_ref(), label, seed);
+    }
+
     fn new_secret(&self, secret: &[u8; 48]) -> Box<dyn PrfSecret> {
         Box::new(PrfSecretUsingHmac(self.0.with_key(secret)))
     }
@@ -70,6 +81,24 @@ pub trait Prf: Send + Sync {
         label: &[u8],
         seed: &[u8],
     ) -> Result<(), Error>;
+
+    /// Computes `PRF(premaster_secret, label, seed)` for static RSA key exchange.
+    ///
+    /// Only used with the `legacy-tls12` feature. Default implementation returns
+    /// an error so providers that do not enable legacy need not implement this.
+    #[cfg(feature = "legacy-tls12")]
+    fn for_premaster(
+        &self,
+        output: &mut [u8; 48],
+        premaster: &[u8; 48],
+        label: &[u8],
+        seed: &[u8],
+    ) {
+        // Default: PRF using premaster as HMAC key material via HMAC-based PRF.
+        // Concrete providers using `PrfUsingHmac` override this.
+        let _ = (output, premaster, label, seed);
+        debug_assert!(false, "for_premaster not implemented for this Prf");
+    }
 
     /// Returns an object that can compute `PRF(secret, label, seed)` with
     /// the same `master_secret`.

@@ -655,6 +655,13 @@ pub enum KeyExchangeAlgorithm {
     DHE,
     /// Key exchange performed via elliptic curve Diffie-Hellman.
     ECDHE,
+    /// Static RSA key transport (TLS 1.2 `TLS_RSA_WITH_*`).
+    ///
+    /// The client encrypts the premaster secret to the server certificate's RSA key.
+    /// No ServerKeyExchange. **No forward secrecy.** Available only with the
+    /// `legacy-tls12` feature (fork).
+    #[cfg(feature = "legacy-tls12")]
+    RSA,
 }
 
 #[cfg(test)]
