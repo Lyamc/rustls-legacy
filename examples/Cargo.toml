@@ -15,10 +15,27 @@ mio = { workspace = true }
 rcgen = { workspace = true }
 rustls = { path = "../rustls", features = ["log"] }
 rustls-aws-lc-rs = { path = "../rustls-aws-lc-rs" }
+rustls-ring = { path = "../rustls-ring", optional = true }
 rustls-util = { path = "../rustls-util" }
 serde = { workspace = true }
 tokio = { workspace = true }
 webpki-roots = { workspace = true }
+
+[features]
+default = []
+# FORK: build legacy static-RSA + CBC demo server
+legacy-tls12 = [
+  "rustls/legacy-tls12",
+  "dep:rustls-ring",
+  "rustls-ring/legacy-tls12",
+  # Feature unification: aws-lc is also a dep and must fill cbc_mac_alg when rustls has the field.
+  "rustls-aws-lc-rs/legacy-tls12",
+]
+
+[[bin]]
+name = "legacy_tls12_server"
+path = "src/bin/legacy_tls12_server.rs"
+required-features = ["legacy-tls12"]
 
 [lints]
 workspace = true

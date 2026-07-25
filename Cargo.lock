@@ -2193,6 +2193,7 @@ dependencies = [
  "rcgen",
  "rustls 0.24.0-dev.1",
  "rustls-aws-lc-rs",
+ "rustls-ring",
  "rustls-util",
  "serde",
  "tokio",

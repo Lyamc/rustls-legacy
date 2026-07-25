@@ -69,10 +69,11 @@ pub struct Tls12CipherSuite {
     /// from raw key material for AEAD suites.
     pub aead_alg: &'static dyn Tls12AeadAlgorithm,
 
-    /// CBC+HMAC bulk algorithm for legacy suites (`legacy-tls12` feature).
+    /// CBC+HMAC bulk algorithm for legacy suites.
     ///
     /// When `Some`, this suite uses MAC-then-encrypt CBC instead of `aead_alg`.
-    /// Stock AEAD suites set this to `None`.
+    /// Stock AEAD suites set this to `None`. Constructing a non-`None` value
+    /// requires the `legacy-tls12` feature (types are feature-gated).
     #[cfg(feature = "legacy-tls12")]
     pub cbc_mac_alg: Option<&'static dyn Tls12CbcMacAlgorithm>,
 }

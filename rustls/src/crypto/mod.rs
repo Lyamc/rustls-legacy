@@ -306,6 +306,11 @@ impl CryptoProvider {
         }
 
         for cs in self.tls12_cipher_suites.iter() {
+            // Static RSA does not use named groups / SupportedKxGroup.
+            #[cfg(feature = "legacy-tls12")]
+            if cs.kx == KeyExchangeAlgorithm::RSA {
+                continue;
+            }
             if supported_kx_algos.contains(&cs.kx) {
                 continue;
             }
