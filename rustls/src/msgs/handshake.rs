@@ -822,6 +822,9 @@ pub(crate) trait KxDecode<'a>: fmt::Debug + Sized {
 pub(crate) enum ClientKeyExchangeParams {
     Ecdh(ClientEcdhParams),
     Dh(ClientDhParams),
+    /// Static RSA: encrypted premaster secret (opaque bytes, typically length-prefixed).
+    #[cfg(feature = "legacy-tls12")]
+    Rsa(Vec<u8>),
 }
 
 impl ClientKeyExchangeParams {
@@ -829,6 +832,8 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.public.bytes(),
             Self::Dh(dh) => dh.public.bytes(),
+            #[cfg(feature = "legacy-tls12")]
+            Self::Rsa(ct) => ct.as_slice(),
         }
     }
 
@@ -836,6 +841,11 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.encode(buf),
             Self::Dh(dh) => dh.encode(buf),
+            #[cfg(feature = "legacy-tls12")]
+            Self::Rsa(ct) => {
+                buf.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+                buf.extend_from_slice(ct);
+            }
         }
     }
 }
@@ -848,10 +858,15 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
             DHE => Self::Dh(ClientDhParams::read(r)?),
             #[cfg(feature = "legacy-tls12")]
             RSA => {
-                // Opaque RSAES-PKCS1-v1_5 ciphertext; length-prefixed in TLS 1.2.
-                // Full support lands with the server handshake path.
-                let _ = r;
-                return Err(InvalidMessage::MissingKeyExchange);
+                // Prefer length-prefixed form; fall back to rest-of-message as ciphertext.
+                let rest = r.rest();
+                if rest.len() >= 2 {
+                    let n = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                    if rest.len() == 2 + n {
+                        return Ok(Self::Rsa(rest[2..].to_vec()));
+                    }
+                }
+                Self::Rsa(rest.to_vec())
             }
         })
     }

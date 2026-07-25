@@ -31,13 +31,26 @@ Experimental.
 |-------|--------|
 | Feature skeleton (`legacy-tls12`, RSA KX enum, key-block MAC slots) | Done |
 | CBC+HMAC record crypto (`Tls12CbcMacAlgorithm`, AES-CBC+SHA) | Done (unit tested) |
-| Static RSA server handshake | Next |
-| Suite constants in provider + ids-rs cutover | Later |
+| Static RSA server handshake + suite constants | Done (compile; interop TBD) |
+| ids-rs / tokio-rustls cutover + full interop | Later |
 
-Algorithms ready for suite registration (behind feature):
+### Using legacy suites (ring provider)
 
-- `AES_128_CBC_SHA`, `AES_256_CBC_SHA`
-- `AES_128_CBC_SHA256`, `AES_256_CBC_SHA256`
+```rust,ignore
+use rustls_ring::{legacy_tls12_provider, LEGACY_TLS12_CIPHER_SUITES};
+// Or: CryptoProvider { tls12_cipher_suites: LEGACY_TLS12_CIPHER_SUITES.into(), ..DEFAULT_PROVIDER }
+
+let provider = legacy_tls12_provider();
+let config = rustls::ServerConfig::builder_with_provider(provider.into())
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+```
+
+Suites (not in default lists):
+
+- `TLS_RSA_WITH_AES_256_CBC_SHA256` (`0x003d`) — primary controller target
+- `TLS_RSA_WITH_AES_128_CBC_SHA256`, `AES_256_CBC_SHA`, `AES_128_CBC_SHA`
 
 ## Relationship to ids-rs
 
