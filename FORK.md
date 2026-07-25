@@ -31,7 +31,7 @@ rustls = { path = "...", features = ["legacy-tls12"] }
 | CBC+HMAC record crypto (`Tls12CbcMacAlgorithm`, AES-CBC+SHA) | Done (unit tested) |
 | Static RSA server handshake + suite constants | Done |
 | OpenSSL interop (4 RSA-CBC suites) | **Done** (see below) |
-| ids-rs dual-stack feature `legacy-tls-fork` | **Phase 1 done** — path dep + async adapter; OpenSSL 4/4 via `ids-rs` |
+| ids-rs dual-stack feature `legacy-tls-fork` | **Phase 1 complete** — OpenSSL 4/4, IDS login+data, e2e 5/5 |
 | Full ids-rs workspace 0.24 (drop companion) | Later (Phase 4; ecosystem) |
 | Encrypt-then-MAC, 3DES, GCM-static-RSA, DHE, … | Not in this fork (companion crate covers catalog) |
 
