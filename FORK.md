@@ -25,8 +25,19 @@ rustls = { path = "...", features = ["legacy-tls12"] }
 
 ## Status
 
-Experimental. Work proceeds in phases (feature skeleton → CBC records → static RSA
-server handshake → suite expansion). See the accompanying implementation plan.
+Experimental.
+
+| Phase | Status |
+|-------|--------|
+| Feature skeleton (`legacy-tls12`, RSA KX enum, key-block MAC slots) | Done |
+| CBC+HMAC record crypto (`Tls12CbcMacAlgorithm`, AES-CBC+SHA) | Done (unit tested) |
+| Static RSA server handshake | Next |
+| Suite constants in provider + ids-rs cutover | Later |
+
+Algorithms ready for suite registration (behind feature):
+
+- `AES_128_CBC_SHA`, `AES_256_CBC_SHA`
+- `AES_128_CBC_SHA256`, `AES_256_CBC_SHA256`
 
 ## Relationship to ids-rs
 

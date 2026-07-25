@@ -8,7 +8,11 @@ use zeroize::Zeroizing;
 
 use crate::common_state::{Protocol, Side};
 use crate::conn::{ConnectionRandoms, Exporter};
-use crate::crypto::cipher::{AeadKey, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm};
+use crate::crypto::cipher::{
+    AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
+};
+#[cfg(feature = "legacy-tls12")]
+use crate::crypto::cipher::Tls12CbcMacAlgorithm;
 use crate::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm};
 use crate::crypto::tls12::PrfSecret;
 use crate::crypto::{self, SignatureScheme, hash};
@@ -62,8 +66,15 @@ pub struct Tls12CipherSuite {
     pub sign: &'static [SignatureScheme],
 
     /// How to produce a [`MessageDecrypter`] or [`MessageEncrypter`]
-    /// from raw key material.
+    /// from raw key material for AEAD suites.
     pub aead_alg: &'static dyn Tls12AeadAlgorithm,
+
+    /// CBC+HMAC bulk algorithm for legacy suites (`legacy-tls12` feature).
+    ///
+    /// When `Some`, this suite uses MAC-then-encrypt CBC instead of `aead_alg`.
+    /// Stock AEAD suites set this to `None`.
+    #[cfg(feature = "legacy-tls12")]
+    pub cbc_mac_alg: Option<&'static dyn Tls12CbcMacAlgorithm>,
 }
 
 impl Tls12CipherSuite {
@@ -248,43 +259,61 @@ impl ConnectionSecrets {
         }
     }
 
+    fn key_block_shape(&self) -> KeyBlockShape {
+        #[cfg(feature = "legacy-tls12")]
+        if let Some(cbc) = self.suite.cbc_mac_alg {
+            return cbc.key_block_shape();
+        }
+        self.suite.aead_alg.key_block_shape()
+    }
+
     /// Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
         // Make a key block, and chop it up (RFC 5246 A.6 order).
         let key_block = self.make_key_block();
-        let shape = self.suite.aead_alg.key_block_shape();
+        let shape = self.key_block_shape();
 
         // MAC keys are present for CBC+HMAC (`legacy-tls12`); AEAD suites use mac_key_len == 0.
         let (client_write_mac, key_block) = key_block.split_at(shape.mac_key_len);
         let (server_write_mac, key_block) = key_block.split_at(shape.mac_key_len);
-        let _ = (client_write_mac, server_write_mac); // used when CBC bulk is wired
 
         let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (client_write_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
         let (server_write_iv, extra) = key_block.split_at(shape.fixed_iv_len);
 
-        let (write_key, write_iv, read_key, read_iv) = match side {
+        let (write_mac, write_key, write_iv, read_mac, read_key, read_iv) = match side {
             Side::Client => (
+                client_write_mac,
                 client_write_key,
                 client_write_iv,
+                server_write_mac,
                 server_write_key,
                 server_write_iv,
             ),
             Side::Server => (
+                server_write_mac,
                 server_write_key,
                 server_write_iv,
+                client_write_mac,
                 client_write_key,
                 client_write_iv,
             ),
         };
 
-        debug_assert_eq!(
-            shape.mac_key_len, 0,
-            "CBC+HMAC cipher pairs require legacy bulk path (not yet wired)"
-        );
+        #[cfg(feature = "legacy-tls12")]
+        if let Some(cbc) = self.suite.cbc_mac_alg {
+            let dec = cbc
+                .decrypter(read_mac, read_key, read_iv)
+                .expect("CBC decrypter");
+            let enc = cbc
+                .encrypter(write_mac, write_key, write_iv)
+                .expect("CBC encrypter");
+            return (dec, enc);
+        }
 
+        let _ = (write_mac, read_mac);
         (
             self.suite
                 .aead_alg
@@ -296,7 +325,7 @@ impl ConnectionSecrets {
     }
 
     fn make_key_block(&self) -> Zeroizing<Vec<u8>> {
-        let shape = self.suite.aead_alg.key_block_shape();
+        let shape = self.key_block_shape();
 
         let len = (shape.mac_key_len + shape.enc_key_len + shape.fixed_iv_len) * 2
             + shape.explicit_nonce_len;
@@ -364,7 +393,7 @@ impl ConnectionSecrets {
     pub(crate) fn extract_secrets(&self, side: Side) -> Result<PartiallyExtractedSecrets, Error> {
         // Make a key block, and chop it up
         let key_block = self.make_key_block();
-        let shape = self.suite.aead_alg.key_block_shape();
+        let shape = self.key_block_shape();
 
         let (_client_mac, key_block) = key_block.split_at(shape.mac_key_len);
         let (_server_mac, key_block) = key_block.split_at(shape.mac_key_len);
@@ -372,6 +401,13 @@ impl ConnectionSecrets {
         let (server_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (client_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
         let (server_iv, explicit_nonce) = key_block.split_at(shape.fixed_iv_len);
+
+        #[cfg(feature = "legacy-tls12")]
+        if self.suite.cbc_mac_alg.is_some() {
+            return Err(Error::General(
+                "extract_secrets not supported for CBC legacy suites".into(),
+            ));
+        }
 
         let client_secrets = self.suite.aead_alg.extract_keys(
             AeadKey::new(client_key),

@@ -15,6 +15,8 @@ default = ["aws-lc-sys", "std"]
 aws-lc-sys = ["aws-lc-rs/aws-lc-sys"]
 fips = ["aws-lc-rs/fips"]
 std = []
+# FORK: enable rustls legacy TLS 1.2 (static RSA / CBC) support.
+legacy-tls12 = ["rustls/legacy-tls12"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, features = ["prebuilt-nasm"] }

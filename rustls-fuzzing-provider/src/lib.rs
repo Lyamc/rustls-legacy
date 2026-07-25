@@ -142,6 +142,8 @@ pub const TLS_FUZZING_SUITE: &Tls12CipherSuite = &Tls12CipherSuite {
     sign: &[SIGNATURE_SCHEME],
     prf_provider: &tls12::PrfUsingHmac(&Hmac),
     aead_alg: &Aead,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
 };
 
 #[derive(Debug, Default)]

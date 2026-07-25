@@ -13,6 +13,8 @@ autobenches = false
 [features]
 default = ["std"]
 std = []
+# FORK: enable rustls legacy TLS 1.2 (static RSA / CBC) support.
+legacy-tls12 = ["rustls/legacy-tls12"]
 
 [dependencies]
 pki-types = { workspace = true }

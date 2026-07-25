@@ -92,6 +92,8 @@ const TLS_TEST_SUITE: &Tls12CipherSuite = &Tls12CipherSuite {
     sign: &[SIGNATURE_SCHEME],
     prf_provider: &tls12::PrfUsingHmac(FAKE_HMAC),
     aead_alg: &Aead,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
 };
 
 #[derive(Debug, Default)]

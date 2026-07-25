@@ -485,6 +485,8 @@ static TLS_DHE_RSA_WITH_AES_128_GCM_SHA256: Tls12CipherSuite = Tls12CipherSuite 
     prf_provider: &tls12::PrfUsingHmac(FAKE_HMAC),
     sign: &[SignatureScheme::ECDSA_NISTP256_SHA256],
     aead_alg: &FakeAead,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
 };
 
 static TLS_DHE_RSA_WITH_AES_256_GCM_SHA384: Tls12CipherSuite = Tls12CipherSuite {
@@ -498,6 +500,8 @@ static TLS_DHE_RSA_WITH_AES_256_GCM_SHA384: Tls12CipherSuite = Tls12CipherSuite 
     prf_provider: &tls12::PrfUsingHmac(FAKE_HMAC),
     sign: &[SignatureScheme::ECDSA_NISTP256_SHA256],
     aead_alg: &FakeAead,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
 };
 
 fn minimal_client_hello() -> ClientHelloPayload {

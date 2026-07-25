@@ -22,7 +22,10 @@ pub(crate) use record_layer::{Decrypted, DecryptionState, EncryptionState, PreEn
 #[cfg(feature = "legacy-tls12")]
 mod legacy_cbc;
 #[cfg(feature = "legacy-tls12")]
-pub use legacy_cbc::Tls12CbcMacAlgorithm;
+pub use legacy_cbc::{
+    AesCbcHmac, Tls12CbcMacAlgorithm, AES_128_CBC_SHA, AES_128_CBC_SHA256, AES_256_CBC_SHA,
+    AES_256_CBC_SHA256,
+};
 
 /// Factory trait for building `MessageEncrypter` and `MessageDecrypter` for a TLS1.3 cipher suite.
 pub trait Tls13AeadAlgorithm: Send + Sync {
