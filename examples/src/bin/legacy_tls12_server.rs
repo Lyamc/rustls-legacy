@@ -1,11 +1,16 @@
 //! Minimal TLS 1.2 **static RSA + CBC** server (fork feature `legacy-tls12`).
 //!
-//! Listens for one connection, completes the handshake, then echoes app data.
+//! Listens for **one** connection, completes the handshake, then echoes app data (`PONG`).
 //!
 //! ```text
+//! cargo build -p rustls-examples --features legacy-tls12 --bin legacy_tls12_server
 //! cargo run -p rustls-examples --features legacy-tls12 --bin legacy_tls12_server -- \
 //!   test-ca/rsa-2048/end.fullchain test-ca/rsa-2048/end.key 127.0.0.1:4443
 //!
+//! # Multi-cipher OpenSSL interop (preferred — avoids shell quoting of @SECLEVEL):
+//! python examples/legacy_tls12_interop.py
+//!
+//! # Single-cipher smoke (set cipher inside Python only):
 //! python -c "
 //! import socket,ssl
 //! ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
