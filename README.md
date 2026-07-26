@@ -6,7 +6,67 @@
 Rustls is a modern TLS library written in Rust.
 </p>
 
-# Status
+# This is a fork (legacy TLS 1.2)
+
+**This repository is not stock [rustls/rustls](https://github.com/rustls/rustls).**
+It is a personal fork maintained at
+[Lyamc/rustls-legacy](https://github.com/Lyamc/rustls-legacy) that adds **opt-in**
+support for obsolete TLS 1.2 suites used by some embedded / industrial clients:
+
+- static **RSA key exchange** (no forward secrecy)
+- **CBC + HMAC** record protection (MAC-then-encrypt)
+
+Upstream intentionally rejects these (see `rustls/src/manual/tlsvulns.rs`). Acceptance
+upstream is extremely unlikely; this fork exists only for interoperability where the
+peer cannot be upgraded.
+
+| | |
+|---|---|
+| Feature flag | `legacy-tls12` (off by default) |
+| Suites | `TLS_RSA_WITH_AES_{128,256}_CBC_SHA{,256}` (`0x002f`, `0x0035`, `0x003c`, `0x003d`) |
+| Provider wiring | ring: `legacy_tls12_provider()` / `LEGACY_TLS12_CIPHER_SUITES` |
+| Interop | OpenSSL 3 client, 4/4 suites PASS — see [FORK.md](FORK.md) |
+
+### Security warning
+
+Static RSA has **no forward secrecy**. CBC MAC-then-encrypt has a long history of
+implementation vulnerabilities. Enable legacy support only on dedicated listeners for
+devices that cannot use modern ECDHE + AEAD. Prefer stock rustls for everything else.
+
+### Quick start
+
+```toml
+rustls = { git = "https://github.com/Lyamc/rustls-legacy", features = ["legacy-tls12"] }
+rustls-ring = { git = "https://github.com/Lyamc/rustls-legacy", features = ["legacy-tls12"] }
+```
+
+```rust,ignore
+use rustls_ring::legacy_tls12_provider;
+
+let provider = legacy_tls12_provider();
+let mut config = rustls::ServerConfig::builder(provider.into())
+    .with_no_client_auth()
+    .with_single_cert(identity, key)?;
+// Older embedded clients often omit Extended Master Secret:
+// config.require_ems = false;
+```
+
+Reproduce the OpenSSL interop check from the repo root:
+
+```text
+cargo build -p rustls-examples --features legacy-tls12 --bin legacy_tls12_server
+python examples/legacy_tls12_interop.py
+```
+
+**Full design notes, suite table, ids-rs cutover status, and limitations:**
+see **[FORK.md](FORK.md)**.
+
+---
+
+# Status (upstream)
+
+The rest of this README describes upstream rustls behaviour. With `legacy-tls12` **off**
+(the default), this fork aims to match upstream defaults.
 
 Rustls is used in production at many organizations and projects. We aim to maintain
 reasonable API surface stability but the API may evolve as we make changes to accommodate
@@ -30,6 +90,8 @@ about it.
 
 The detailed list of changes in each release can be found at
 https://github.com/rustls/rustls/releases.
+
+Fork-specific changes are documented in [FORK.md](FORK.md).
 
 # Documentation
 

@@ -498,6 +498,10 @@ fn emit_client_kx(
         KeyExchangeAlgorithm::DHE => ClientKeyExchangeParams::Dh(ClientDhParams {
             public: SizedPayload::from(Payload::new(pub_key.to_vec())),
         }),
+        #[cfg(feature = "legacy-tls12")]
+        KeyExchangeAlgorithm::RSA => {
+            unreachable!("static RSA client key exchange is not implemented yet");
+        }
     }
     .encode(&mut buf);
     let pubkey = Payload::new(buf);

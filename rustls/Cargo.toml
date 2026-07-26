@@ -19,14 +19,32 @@ brotli = ["dep:brotli", "dep:brotli-decompressor"]
 log = ["dep:log"]
 webpki = ["dep:webpki"]
 zlib = ["dep:zlib-rs"]
+# FORK: static RSA key exchange + CBC+HMAC TLS 1.2 records (opt-in; not upstream).
+# Does not alter default cipher suite lists; see FORK.md.
+legacy-tls12 = [
+  "dep:aes",
+  "dep:cbc",
+  "dep:cipher",
+  "dep:getrandom",
+  "dep:hmac",
+  "dep:sha1",
+  "dep:sha2",
+]
 
 [dependencies]
+aes = { version = "0.8", optional = true }
 brotli = { workspace = true, optional = true }
 brotli-decompressor = { workspace = true, optional = true }
+cbc = { version = "0.1", optional = true, features = ["alloc"] }
+cipher = { version = "0.4", optional = true }
+getrandom = { version = "0.2", optional = true }
 hashbrown = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
 log = { workspace = true, optional = true }
 # only required for no-std
 once_cell = { workspace = true, features = ["std"] }
+sha1 = { version = "0.10", optional = true, default-features = false }
+sha2 = { version = "0.10", optional = true, default-features = false }
 subtle = { workspace = true }
 webpki = { workspace = true, optional = true }
 pki-types = { workspace = true, features = ["std"] }
@@ -37,7 +55,8 @@ zlib-rs = { workspace = true, optional = true }
 bencher = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }
-rcgen = { workspace = true }
+# Prefer ring-backed rcgen so unit tests build on Windows without NASM/aws-lc.
+rcgen = { version = "0.14.4", default-features = false, features = ["pem", "ring"] }
 rustls-test = { workspace = true, default-features = false }
 time = { workspace = true }
 webpki-roots = { workspace = true }

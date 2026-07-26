@@ -19,6 +19,14 @@ pub use messages::{
 mod record_layer;
 pub(crate) use record_layer::{Decrypted, DecryptionState, EncryptionState, PreEncryptAction};
 
+#[cfg(feature = "legacy-tls12")]
+mod legacy_cbc;
+#[cfg(feature = "legacy-tls12")]
+pub use legacy_cbc::{
+    AesCbcHmac, Tls12CbcMacAlgorithm, AES_128_CBC_SHA, AES_128_CBC_SHA256, AES_256_CBC_SHA,
+    AES_256_CBC_SHA256,
+};
+
 /// Factory trait for building `MessageEncrypter` and `MessageDecrypter` for a TLS1.3 cipher suite.
 pub trait Tls13AeadAlgorithm: Send + Sync {
     /// Build a `MessageEncrypter` for the given key/iv.
@@ -118,9 +126,17 @@ impl core::error::Error for UnsupportedOperationError {}
 
 /// How a TLS1.2 `key_block` is partitioned.
 ///
-/// Note: ciphersuites with non-zero `mac_key_length` are  not currently supported.
+/// AEAD suites use `mac_key_len == 0`. CBC+HMAC suites (`legacy-tls12` feature)
+/// set `mac_key_len` to the HMAC key size (e.g. 20 for SHA-1, 32 for SHA-256).
 #[expect(clippy::exhaustive_structs)]
 pub struct KeyBlockShape {
+    /// How long the write MAC keys are (0 for AEAD suites).
+    ///
+    /// `mac_key_length` terminology is from the standard ([RFC5246 A.6]).
+    ///
+    /// [RFC5246 A.6]: <https://www.rfc-editor.org/rfc/rfc5246#appendix-A.6>
+    pub mac_key_len: usize,
+
     /// How long keys are.
     ///
     /// `enc_key_length` terminology is from the standard ([RFC5246 A.6]).

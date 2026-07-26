@@ -25,6 +25,8 @@ pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: &Tls12CipherSuite = &T
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
     aead_alg: &ChaCha20Poly1305,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
 };
 
@@ -39,6 +41,8 @@ pub static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: &Tls12CipherSuite = &Tls
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
     aead_alg: &ChaCha20Poly1305,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
 };
 
@@ -53,6 +57,8 @@ pub static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: &Tls12CipherSuite = &Tls12Ciph
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
     aead_alg: &AES128_GCM,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
 };
 
@@ -67,6 +73,8 @@ pub static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: &Tls12CipherSuite = &Tls12Ciph
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
     aead_alg: &AES256_GCM,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA384),
 };
 
@@ -81,6 +89,8 @@ pub static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: &Tls12CipherSuite = &Tls12Ci
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
     aead_alg: &AES128_GCM,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
 };
 
@@ -95,7 +105,77 @@ pub static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: &Tls12CipherSuite = &Tls12Ci
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
     aead_alg: &AES256_GCM,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
     prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA384),
+};
+
+/// Legacy static-RSA + AES-256-CBC-SHA256 (`0x003d`). Requires `legacy-tls12`.
+///
+/// Not included in [`crate::DEFAULT_TLS12_CIPHER_SUITES`]. Use
+/// [`crate::LEGACY_TLS12_CIPHER_SUITES`] for dedicated legacy listeners.
+#[cfg(feature = "legacy-tls12")]
+pub static TLS_RSA_WITH_AES_256_CBC_SHA256: &Tls12CipherSuite = &Tls12CipherSuite {
+    common: CipherSuiteCommon {
+        suite: CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA256,
+        hash_provider: &super::hash::SHA256,
+        confidentiality_limit: u64::MAX,
+    },
+    protocol_version: TLS12_VERSION,
+    kx: KeyExchangeAlgorithm::RSA,
+    sign: TLS12_RSA_SCHEMES,
+    // Unused when `cbc_mac_alg` is set; kept for struct layout.
+    aead_alg: &AES256_GCM,
+    cbc_mac_alg: Some(&rustls::crypto::cipher::AES_256_CBC_SHA256),
+    prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+};
+
+/// Legacy static-RSA + AES-128-CBC-SHA (`0x002f`). Requires `legacy-tls12`.
+#[cfg(feature = "legacy-tls12")]
+pub static TLS_RSA_WITH_AES_128_CBC_SHA: &Tls12CipherSuite = &Tls12CipherSuite {
+    common: CipherSuiteCommon {
+        suite: CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
+        hash_provider: &super::hash::SHA256,
+        confidentiality_limit: u64::MAX,
+    },
+    protocol_version: TLS12_VERSION,
+    kx: KeyExchangeAlgorithm::RSA,
+    sign: TLS12_RSA_SCHEMES,
+    aead_alg: &AES128_GCM,
+    cbc_mac_alg: Some(&rustls::crypto::cipher::AES_128_CBC_SHA),
+    prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+};
+
+/// Legacy static-RSA + AES-256-CBC-SHA (`0x0035`). Requires `legacy-tls12`.
+#[cfg(feature = "legacy-tls12")]
+pub static TLS_RSA_WITH_AES_256_CBC_SHA: &Tls12CipherSuite = &Tls12CipherSuite {
+    common: CipherSuiteCommon {
+        suite: CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
+        hash_provider: &super::hash::SHA256,
+        confidentiality_limit: u64::MAX,
+    },
+    protocol_version: TLS12_VERSION,
+    kx: KeyExchangeAlgorithm::RSA,
+    sign: TLS12_RSA_SCHEMES,
+    aead_alg: &AES256_GCM,
+    cbc_mac_alg: Some(&rustls::crypto::cipher::AES_256_CBC_SHA),
+    prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+};
+
+/// Legacy static-RSA + AES-128-CBC-SHA256 (`0x003c`). Requires `legacy-tls12`.
+#[cfg(feature = "legacy-tls12")]
+pub static TLS_RSA_WITH_AES_128_CBC_SHA256: &Tls12CipherSuite = &Tls12CipherSuite {
+    common: CipherSuiteCommon {
+        suite: CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA256,
+        hash_provider: &super::hash::SHA256,
+        confidentiality_limit: u64::MAX,
+    },
+    protocol_version: TLS12_VERSION,
+    kx: KeyExchangeAlgorithm::RSA,
+    sign: TLS12_RSA_SCHEMES,
+    aead_alg: &AES128_GCM,
+    cbc_mac_alg: Some(&rustls::crypto::cipher::AES_128_CBC_SHA256),
+    prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
 };
 
 static TLS12_ECDSA_SCHEMES: &[SignatureScheme] = &[
@@ -148,6 +228,7 @@ impl Tls12AeadAlgorithm for GcmAlgorithm {
 
     fn key_block_shape(&self) -> KeyBlockShape {
         KeyBlockShape {
+            mac_key_len: 0,
             enc_key_len: self.0.key_len(),
             fixed_iv_len: 4,
             explicit_nonce_len: 8,
@@ -198,6 +279,7 @@ impl Tls12AeadAlgorithm for ChaCha20Poly1305 {
 
     fn key_block_shape(&self) -> KeyBlockShape {
         KeyBlockShape {
+            mac_key_len: 0,
             enc_key_len: 32,
             fixed_iv_len: 12,
             explicit_nonce_len: 0,

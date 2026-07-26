@@ -43,6 +43,12 @@ pub mod tls12;
 /// Cryptography specific to TLS1.3.
 pub mod tls13;
 
+/// Static RSA key transport helpers (`legacy-tls12` feature).
+#[cfg(feature = "legacy-tls12")]
+pub mod legacy_rsa;
+#[cfg(feature = "legacy-tls12")]
+pub use legacy_rsa::{RsaPremasterDecrypt, RsaPremasterDecryptor};
+
 /// Hybrid public key encryption (RFC 9180).
 pub mod hpke;
 
@@ -300,6 +306,11 @@ impl CryptoProvider {
         }
 
         for cs in self.tls12_cipher_suites.iter() {
+            // Static RSA does not use named groups / SupportedKxGroup.
+            #[cfg(feature = "legacy-tls12")]
+            if cs.kx == KeyExchangeAlgorithm::RSA {
+                continue;
+            }
             if supported_kx_algos.contains(&cs.kx) {
                 continue;
             }

@@ -16,7 +16,15 @@ use rustls::error::Error;
 /// A `SigningKey` for RSA-PKCS1 or RSA-PSS.
 pub(super) struct RsaSigningKey {
     key: Arc<RsaKeyPair>,
+    /// Used for TLS 1.2 static RSA premaster decryption (`legacy-tls12`).
+    #[cfg(feature = "legacy-tls12")]
+    decrypt_key: Arc<RsaPremasterKey>,
 }
+
+/// Local wrapper so we can implement rustls's `RsaPremasterDecrypt` (orphan rules).
+#[cfg(feature = "legacy-tls12")]
+#[derive(Debug)]
+struct RsaPremasterKey(::rsa::RsaPrivateKey);
 
 impl RsaSigningKey {
     fn to_signer(&self, scheme: SignatureScheme) -> RsaSigner {
@@ -61,6 +69,34 @@ impl SigningKey for RsaSigningKey {
             self.key.public_key(),
         ))
     }
+
+    #[cfg(feature = "legacy-tls12")]
+    fn rsa_premaster_decryptor(&self) -> Option<rustls::crypto::RsaPremasterDecryptor> {
+        Some(self.decrypt_key.clone())
+    }
+}
+
+#[cfg(feature = "legacy-tls12")]
+impl rustls::crypto::RsaPremasterDecrypt for RsaPremasterKey {
+    fn decrypt_premaster(&self, ciphertext: &[u8]) -> [u8; 48] {
+        use ::rsa::Pkcs1v15Encrypt;
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        match self.0.decrypt(Pkcs1v15Encrypt, ciphertext) {
+            Ok(pms) if pms.len() == 48 => {
+                let mut out = [0u8; 48];
+                out.copy_from_slice(&pms);
+                out
+            }
+            _ => {
+                let mut fake = [0u8; 48];
+                let _ = SystemRandom::new().fill(&mut fake);
+                fake[0] = 0x03;
+                fake[1] = 0x03;
+                fake
+            }
+        }
+    }
 }
 
 impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
@@ -82,8 +118,28 @@ impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
             Error::General(format!("failed to parse RSA private key: {key_rejected}"))
         })?;
 
+        #[cfg(feature = "legacy-tls12")]
+        let decrypt_key = {
+            use ::rsa::pkcs1::DecodeRsaPrivateKey;
+            use ::rsa::pkcs8::DecodePrivateKey;
+            let k = match der {
+                PrivateKeyDer::Pkcs1(pkcs1) => ::rsa::RsaPrivateKey::from_pkcs1_der(
+                    pkcs1.secret_pkcs1_der(),
+                )
+                .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?,
+                PrivateKeyDer::Pkcs8(pkcs8) => ::rsa::RsaPrivateKey::from_pkcs8_der(
+                    pkcs8.secret_pkcs8_der(),
+                )
+                .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?,
+                _ => unreachable!(),
+            };
+            Arc::new(RsaPremasterKey(k))
+        };
+
         Ok(Self {
             key: Arc::new(key_pair),
+            #[cfg(feature = "legacy-tls12")]
+            decrypt_key,
         })
     }
 }

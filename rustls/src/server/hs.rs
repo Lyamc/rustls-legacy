@@ -640,6 +640,10 @@ impl ExpectClientHello {
                 KeyExchangeAlgorithm::ECDHE => {
                     ecdhe_possible |= supported.is_some();
                 }
+                #[cfg(feature = "legacy-tls12")]
+                KeyExchangeAlgorithm::RSA => {
+                    // Static RSA does not use named groups.
+                }
             }
 
             if let Some(supported) = supported {
@@ -662,7 +666,16 @@ impl ExpectClientHello {
             None
         };
 
-        if !ecdhe_possible && !ffdhe_possible {
+        #[cfg(feature = "legacy-tls12")]
+        let rsa_possible = suites.iter().any(|s| {
+            client_suites.contains(&s.suite())
+                && s.usable_for_kx_algorithm(KeyExchangeAlgorithm::RSA)
+                && s.usable_for_signature_scheme(sig_scheme)
+        });
+        #[cfg(not(feature = "legacy-tls12"))]
+        let rsa_possible = false;
+
+        if !ecdhe_possible && !ffdhe_possible && !rsa_possible {
             return Err(PeerIncompatible::NoKxGroupsInCommon);
         }
 
@@ -681,9 +694,19 @@ impl ExpectClientHello {
 
                 // Reduce our supported ciphersuites by the certified key's algorithm.
                 (suite.usable_for_signature_scheme(sig_scheme)
-                // And support for one of the key exchange groups
+                // And support for one of the key exchange groups (or static RSA)
                 && (ecdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::ECDHE)
-                || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE)))
+                || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE)
+                || {
+                    #[cfg(feature = "legacy-tls12")]
+                    {
+                        suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::RSA)
+                    }
+                    #[cfg(not(feature = "legacy-tls12"))]
+                    {
+                        false
+                    }
+                }))
                 .then_some(suite)
             });
 
@@ -718,6 +741,10 @@ impl ExpectClientHello {
                 } else {
                     Err(PeerIncompatible::NoKxGroupsInCommon)
                 }
+            }
+            #[cfg(feature = "legacy-tls12")]
+            None if suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::RSA) => {
+                Ok((suite, crate::crypto::legacy_rsa::STATIC_RSA_KX_PLACEHOLDER))
             }
             None => Err(PeerIncompatible::NoKxGroupsInCommon),
         }

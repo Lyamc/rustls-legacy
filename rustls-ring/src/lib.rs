@@ -82,6 +82,19 @@ pub const DEFAULT_TLS12_PROVIDER: CryptoProvider = CryptoProvider {
     ..DEFAULT_PROVIDER
 };
 
+/// TLS 1.2-only provider with **legacy static-RSA + CBC** suites only.
+///
+/// Requires the `legacy-tls12` feature. For dedicated listeners that must speak
+/// to older embedded clients. Do not use for general-purpose internet TLS.
+#[cfg(feature = "legacy-tls12")]
+pub fn legacy_tls12_provider() -> CryptoProvider {
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Borrowed(LEGACY_TLS12_CIPHER_SUITES),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..DEFAULT_PROVIDER
+    }
+}
+
 /// Default crypto provider.
 #[derive(Debug)]
 struct Ring;
@@ -155,6 +168,8 @@ impl TicketerFactory for Ring {
 pub static DEFAULT_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = ALL_TLS12_CIPHER_SUITES;
 
 /// A list of all the TLS1.2 cipher suites supported by the rustls *ring* provider.
+///
+/// Does **not** include legacy static-RSA/CBC suites; see [`LEGACY_TLS12_CIPHER_SUITES`].
 pub static ALL_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
     tls12::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     tls12::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -162,6 +177,19 @@ pub static ALL_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
     tls12::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     tls12::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     tls12::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+/// Legacy TLS 1.2 static-RSA + CBC suites (`legacy-tls12` feature).
+///
+/// **Not secure by modern standards** (no forward secrecy; CBC). Use only on
+/// dedicated listeners for older embedded clients. Prefer combining with
+/// modern suites only if you intentionally allow negotiation either way.
+#[cfg(feature = "legacy-tls12")]
+pub static LEGACY_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
+    tls12::TLS_RSA_WITH_AES_256_CBC_SHA256,
+    tls12::TLS_RSA_WITH_AES_128_CBC_SHA256,
+    tls12::TLS_RSA_WITH_AES_256_CBC_SHA,
+    tls12::TLS_RSA_WITH_AES_128_CBC_SHA,
 ];
 
 /// The TLS1.3 cipher suite configuration that an application should use by default.
@@ -183,6 +211,11 @@ pub mod cipher_suite {
         TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    };
+    #[cfg(feature = "legacy-tls12")]
+    pub use super::tls12::{
+        TLS_RSA_WITH_AES_128_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA256, TLS_RSA_WITH_AES_256_CBC_SHA,
+        TLS_RSA_WITH_AES_256_CBC_SHA256,
     };
     pub use super::tls13::{
         TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,

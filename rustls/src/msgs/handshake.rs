@@ -776,8 +776,12 @@ impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
     }
 }
 
-pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
-    &[KeyExchangeAlgorithm::ECDHE, KeyExchangeAlgorithm::DHE];
+pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] = &[
+    KeyExchangeAlgorithm::ECDHE,
+    KeyExchangeAlgorithm::DHE,
+    #[cfg(feature = "legacy-tls12")]
+    KeyExchangeAlgorithm::RSA,
+];
 
 // We don't support arbitrary curves.  It's a terrible
 // idea and unnecessary attack surface.  Please,
@@ -818,6 +822,9 @@ pub(crate) trait KxDecode<'a>: fmt::Debug + Sized {
 pub(crate) enum ClientKeyExchangeParams {
     Ecdh(ClientEcdhParams),
     Dh(ClientDhParams),
+    /// Static RSA: encrypted premaster secret (opaque bytes, typically length-prefixed).
+    #[cfg(feature = "legacy-tls12")]
+    Rsa(Vec<u8>),
 }
 
 impl ClientKeyExchangeParams {
@@ -825,6 +832,8 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.public.bytes(),
             Self::Dh(dh) => dh.public.bytes(),
+            #[cfg(feature = "legacy-tls12")]
+            Self::Rsa(ct) => ct.as_slice(),
         }
     }
 
@@ -832,6 +841,11 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.encode(buf),
             Self::Dh(dh) => dh.encode(buf),
+            #[cfg(feature = "legacy-tls12")]
+            Self::Rsa(ct) => {
+                buf.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+                buf.extend_from_slice(ct);
+            }
         }
     }
 }
@@ -842,6 +856,18 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
             DHE => Self::Dh(ClientDhParams::read(r)?),
+            #[cfg(feature = "legacy-tls12")]
+            RSA => {
+                // Prefer length-prefixed form; fall back to rest-of-message as ciphertext.
+                let rest = r.rest();
+                if rest.len() >= 2 {
+                    let n = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                    if rest.len() == 2 + n {
+                        return Ok(Self::Rsa(rest[2..].to_vec()));
+                    }
+                }
+                Self::Rsa(rest.to_vec())
+            }
         })
     }
 }
@@ -972,6 +998,10 @@ impl ServerKeyExchangeParams {
         match kx.group().key_exchange_algorithm() {
             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
             KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
+            #[cfg(feature = "legacy-tls12")]
+            KeyExchangeAlgorithm::RSA => {
+                unreachable!("static RSA has no ServerKeyExchange params")
+            }
         }
     }
 
@@ -996,6 +1026,8 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
             DHE => Self::Dh(ServerDhParams::read(r)?),
+            #[cfg(feature = "legacy-tls12")]
+            RSA => return Err(InvalidMessage::MissingKeyExchange),
         })
     }
 }

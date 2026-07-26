@@ -113,15 +113,23 @@ mod client_hello {
             // it means that only the uncompressed point format is
             // supported"
             // - <https://datatracker.ietf.org/doc/html/rfc8422#section-5.1.2>
-            let supported_ec_point_formats = input
-                .client_hello
-                .ec_point_formats
-                .unwrap_or_default();
+            // Static RSA suites do not use EC points; skip for those.
+            #[cfg(feature = "legacy-tls12")]
+            let need_ec_points = suite.kx != crate::crypto::kx::KeyExchangeAlgorithm::RSA;
+            #[cfg(not(feature = "legacy-tls12"))]
+            let need_ec_points = true;
 
-            trace!("ecpoints {supported_ec_point_formats:?}");
+            if need_ec_points {
+                let supported_ec_point_formats = input
+                    .client_hello
+                    .ec_point_formats
+                    .unwrap_or_default();
 
-            if !supported_ec_point_formats.uncompressed {
-                return Err(PeerIncompatible::UncompressedEcPointsRequired.into());
+                trace!("ecpoints {supported_ec_point_formats:?}");
+
+                if !supported_ec_point_formats.uncompressed {
+                    return Err(PeerIncompatible::UncompressedEcPointsRequired.into());
+                }
             }
 
             // -- If TLS1.3 is enabled, signal the downgrade in the server random
@@ -194,7 +202,35 @@ mod client_hello {
                 None | Some([]) => {}
                 Some(response) => emit_cert_status(&mut flight, response),
             }
-            let server_kx = emit_server_kx(&mut flight, kx_group, credentials.signer, &randoms)?;
+
+            #[cfg(feature = "legacy-tls12")]
+            let is_static_rsa = suite.kx == crate::crypto::kx::KeyExchangeAlgorithm::RSA;
+            #[cfg(not(feature = "legacy-tls12"))]
+            let is_static_rsa = false;
+
+            #[cfg(feature = "legacy-tls12")]
+            let rsa_premaster_decrypt = credentials.rsa_premaster_decrypt.clone();
+
+            let server_kx = if is_static_rsa {
+                // Static RSA: no ServerKeyExchange.
+                drop(credentials.signer);
+                None
+            } else {
+                Some(emit_server_kx(
+                    &mut flight,
+                    kx_group,
+                    credentials.signer,
+                    &randoms,
+                )?)
+            };
+
+            #[cfg(feature = "legacy-tls12")]
+            if is_static_rsa && rsa_premaster_decrypt.is_none() {
+                return Err(Error::General(
+                    "static RSA suite selected but credential has no RSA decrypt key".into(),
+                ));
+            }
+
             let doing_client_auth = emit_certificate_req(&mut flight, &st.config)?;
             emit_server_hello_done(&mut flight);
 
@@ -216,6 +252,8 @@ mod client_hello {
                     randoms,
                     suite,
                     server_kx,
+                    #[cfg(feature = "legacy-tls12")]
+                    rsa_premaster_decrypt,
                 })
                 .into())
             } else {
@@ -225,6 +263,8 @@ mod client_hello {
                     suite,
                     server_kx,
                     peer_identity: None,
+                    #[cfg(feature = "legacy-tls12")]
+                    rsa_premaster_decrypt,
                 })
                 .into())
             }
@@ -524,7 +564,9 @@ struct ExpectCertificate {
     hs: HandshakeState,
     randoms: ConnectionRandoms,
     suite: &'static Tls12CipherSuite,
-    server_kx: GroupAndKeyExchange,
+    server_kx: Option<GroupAndKeyExchange>,
+    #[cfg(feature = "legacy-tls12")]
+    rsa_premaster_decrypt: Option<crate::crypto::RsaPremasterDecryptor>,
 }
 
 impl ExpectCertificate {
@@ -577,6 +619,8 @@ impl ExpectCertificate {
             suite: self.suite,
             server_kx: self.server_kx,
             peer_identity,
+            #[cfg(feature = "legacy-tls12")]
+            rsa_premaster_decrypt: self.rsa_premaster_decrypt,
         })
         .into())
     }
@@ -593,8 +637,10 @@ struct ExpectClientKx {
     hs: HandshakeState,
     randoms: ConnectionRandoms,
     suite: &'static Tls12CipherSuite,
-    server_kx: GroupAndKeyExchange,
+    server_kx: Option<GroupAndKeyExchange>,
     peer_identity: Option<(Identity<'static>, PeerVerified)>,
+    #[cfg(feature = "legacy-tls12")]
+    rsa_premaster_decrypt: Option<crate::crypto::RsaPremasterDecryptor>,
 }
 
 impl ExpectClientKx {
@@ -614,19 +660,54 @@ impl ExpectClientKx {
             .using_ems
             .then(|| self.hs.transcript.current_hash());
 
-        // Complete key agreement, and set up encryption with the
-        // resulting premaster secret.
-        let peer_kx_params =
-            tls12::decode_kx_params::<ClientKeyExchangeParams>(self.suite.kx, client_kx.bytes())?;
-
-        let secrets = ConnectionSecrets::from_key_exchange(
-            self.server_kx.kx,
-            peer_kx_params.pub_key(),
-            ems_seed,
-            self.randoms,
-            self.suite,
-        )?;
-        output.output(OutputEvent::KeyExchangeGroup(self.server_kx.group));
+        let secrets = {
+            #[cfg(feature = "legacy-tls12")]
+            if self.suite.kx == crate::crypto::kx::KeyExchangeAlgorithm::RSA {
+                let decryptor = self.rsa_premaster_decrypt.ok_or_else(|| {
+                    Error::General("static RSA CKE without decryptor".into())
+                })?;
+                let ciphertext =
+                    crate::crypto::legacy_rsa::parse_rsa_encrypted_premaster(client_kx.bytes())?;
+                let premaster = decryptor.decrypt_premaster(&ciphertext);
+                ConnectionSecrets::from_premaster(&premaster, ems_seed, self.randoms, self.suite)
+            } else {
+                let server_kx = self.server_kx.take().ok_or_else(|| {
+                    Error::General("missing ephemeral KX state".into())
+                })?;
+                let peer_kx_params = tls12::decode_kx_params::<ClientKeyExchangeParams>(
+                    self.suite.kx,
+                    client_kx.bytes(),
+                )?;
+                let secrets = ConnectionSecrets::from_key_exchange(
+                    server_kx.kx,
+                    peer_kx_params.pub_key(),
+                    ems_seed,
+                    self.randoms,
+                    self.suite,
+                )?;
+                output.output(OutputEvent::KeyExchangeGroup(server_kx.group));
+                secrets
+            }
+            #[cfg(not(feature = "legacy-tls12"))]
+            {
+                let server_kx = self.server_kx.take().ok_or_else(|| {
+                    Error::General("missing ephemeral KX state".into())
+                })?;
+                let peer_kx_params = tls12::decode_kx_params::<ClientKeyExchangeParams>(
+                    self.suite.kx,
+                    client_kx.bytes(),
+                )?;
+                let secrets = ConnectionSecrets::from_key_exchange(
+                    server_kx.kx,
+                    peer_kx_params.pub_key(),
+                    ems_seed,
+                    self.randoms,
+                    self.suite,
+                )?;
+                output.output(OutputEvent::KeyExchangeGroup(server_kx.group));
+                secrets
+            }
+        };
 
         self.hs.config.key_log.log(
             "CLIENT_RANDOM",

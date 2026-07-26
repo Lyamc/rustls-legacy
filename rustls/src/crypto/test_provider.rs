@@ -92,6 +92,8 @@ const TLS_TEST_SUITE: &Tls12CipherSuite = &Tls12CipherSuite {
     sign: &[SIGNATURE_SCHEME],
     prf_provider: &tls12::PrfUsingHmac(FAKE_HMAC),
     aead_alg: &Aead,
+    #[cfg(feature = "legacy-tls12")]
+    cbc_mac_alg: None,
 };
 
 #[derive(Debug, Default)]
@@ -347,6 +349,7 @@ impl Tls12AeadAlgorithm for Aead {
 
     fn key_block_shape(&self) -> KeyBlockShape {
         KeyBlockShape {
+            mac_key_len: 0,
             enc_key_len: 32,
             fixed_iv_len: 12,
             explicit_nonce_len: 0,

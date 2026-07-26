@@ -176,6 +176,8 @@ impl Credentials {
             identity: self.identity.clone(),
             signer: self.key.choose_scheme(sig_schemes)?,
             ocsp: self.ocsp.clone(),
+            #[cfg(feature = "legacy-tls12")]
+            rsa_premaster_decrypt: self.key.rsa_premaster_decryptor(),
         })
     }
 }
@@ -201,6 +203,9 @@ pub struct SelectedCredential {
     /// An optional OCSP response from the certificate issuer,
     /// attesting to its continued validity.
     pub ocsp: Option<Arc<[u8]>>,
+    /// Optional RSA private key for static RSA key exchange (`legacy-tls12`).
+    #[cfg(feature = "legacy-tls12")]
+    pub rsa_premaster_decrypt: Option<super::RsaPremasterDecryptor>,
 }
 
 /// A peer's identity, depending on the negotiated certificate type.
@@ -415,6 +420,12 @@ pub trait SigningKey: Debug + Send + Sync {
     /// If an implementation does not have the ability to derive this,
     /// it can return `None`.
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>>;
+
+    /// Optional RSA decryptor for TLS 1.2 static RSA key exchange (`legacy-tls12`).
+    #[cfg(feature = "legacy-tls12")]
+    fn rsa_premaster_decryptor(&self) -> Option<super::RsaPremasterDecryptor> {
+        None
+    }
 }
 
 /// A thing that can sign a message.
