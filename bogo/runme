@@ -6,10 +6,6 @@
 set -xe
 
 case ${BOGO_SHIM_PROVIDER:-aws-lc-rs} in
-  ring)
-      cpp -P -DRING config.json.in > config.json
-      cargo run -- -print-rustls-provider
-      ;;
   aws-lc-rs)
       cpp -P -DAWS_LC_RS config.json.in > config.json
       export AWS_LC_SYS_NO_JITTER_ENTROPY=1
@@ -22,14 +18,40 @@ case ${BOGO_SHIM_PROVIDER:-aws-lc-rs} in
   existing)
       ;;
   *)
-      echo "unsupported BOGO_SHIM_PROVIDER: supported are (ring|aws-lc-rs|aws-lc-rs-fips|post-quantum|existing)"
+      echo "unsupported BOGO_SHIM_PROVIDER: supported are (aws-lc-rs|aws-lc-rs-fips|post-quantum|existing)"
       exit 1
       ;;
 esac
 
-if [ ! -e bogo/ssl/test/runner/runner.test ] ; then
-  ./fetch-and-build
+if [ ! -e bogo/.git ] ; then
+  mkdir -p bogo
+  pushd bogo
+
+  git init --initial-branch main
+  git config core.sparsecheckout 1
+  cat << EOF > .git/info/sparse-checkout
+go.mod
+go.sum
+ssl/test/runner
+util/testresult
+EOF
+
+  popd
   cp -v keys/* bogo/
+fi
+
+# fix on a tested point of rustls-testing branch
+COMMIT=9389a4af2c6c47a59ec39bfb51e4da2fe971d1bc
+changed=$([ "$(git -C bogo rev-parse HEAD)" != "$COMMIT" ] && echo true || echo false)
+if $changed ; then
+  pushd bogo
+  git fetch --depth=1 https://github.com/rustls/boringssl.git $COMMIT
+  git checkout $COMMIT
+  popd
+fi
+
+if $changed || [ ! -e bogo/ssl/test/runner/runner.test ] ; then
+  (cd bogo/ssl/test/runner && go test -c)
 fi
 
 # Best effort on OS-X

@@ -9,12 +9,15 @@ use zeroize::Zeroize;
 
 use super::config::ServerConfig;
 use super::hs::ServerState;
-use super::{CommonServerSessionValue, ServerSessionKey, ServerSessionValue};
+use super::{
+    CommonServerSessionValue, STATEFUL_SESSION_LIFETIME, ServerSessionKey, ServerSessionValue,
+};
+use crate::ConnectionTrafficSecrets;
 use crate::check::inappropriate_message;
 use crate::common_state::{Event, HandshakeFlightTls12, HandshakeKind, Output, OutputEvent, Side};
 use crate::conn::kernel::KernelState;
-use crate::conn::{ConnectionRandoms, Input};
-use crate::crypto::cipher::{MessageDecrypter, MessageEncrypter, Payload};
+use crate::conn::{ConnectionRandoms, DataKind, Encrypter, Input, State, VerifySidePeerIdentity};
+use crate::crypto::cipher::{EncodableVersion, Payload, RecordDecrypter, RecordEncrypter};
 use crate::crypto::kx::{ActiveKeyExchange, SupportedKxGroup};
 use crate::crypto::{Identity, TicketProducer};
 use crate::enums::{
@@ -22,45 +25,20 @@ use crate::enums::{
 };
 use crate::error::{ApiMisuse, Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
-use crate::log::{debug, trace};
 use crate::msgs::{
     CertificateChain, ChangeCipherSpecPayload, ClientKeyExchangeParams, Codec,
-    HandshakeAlignedProof, HandshakeMessagePayload, HandshakePayload, Message, MessagePayload,
-    NewSessionTicketPayload, NewSessionTicketPayloadTls13, Reader, SessionId,
+    HandshakeAlignedProof, HandshakeMessagePayload, HandshakePayload, MAX_TICKET_LIFETIME, Message,
+    MessagePayload, NewSessionTicketPayload, NewSessionTicketPayloadTls13, Reader, SessionId,
 };
+use crate::server::ServerSide;
 use crate::suites::PartiallyExtractedSecrets;
 use crate::sync::Arc;
 use crate::tls12::{self, ConnectionSecrets, Tls12CipherSuite};
 use crate::tls13::key_schedule::KeyScheduleTrafficSend;
-use crate::verify::{ClientIdentity, PeerVerified, SignatureVerificationInput};
-use crate::{ConnectionTrafficSecrets, verify};
-
-#[expect(private_interfaces)]
-pub(crate) enum Tls12State {
-    Certificate(Box<ExpectCertificate>),
-    ClientKx(Box<ExpectClientKx>),
-    CertificateVerify(Box<ExpectCertificateVerify>),
-    ChangeCipherSpec(Box<ExpectCcs>),
-    Finished(Box<ExpectFinished>),
-    Traffic(Box<ExpectTraffic>),
-}
-
-impl Tls12State {
-    pub(crate) fn handle<'m>(
-        self,
-        input: Input<'m>,
-        output: &mut dyn Output<'m>,
-    ) -> Result<ServerState, Error> {
-        match self {
-            Self::Certificate(e) => e.handle(input, output),
-            Self::ClientKx(e) => e.handle(input, output),
-            Self::CertificateVerify(e) => e.handle(input, output),
-            Self::ChangeCipherSpec(e) => e.handle(input, output),
-            Self::Finished(e) => e.handle(input, output),
-            Self::Traffic(e) => e.handle(input, output),
-        }
-    }
-}
+use crate::tracing::{debug, trace, warn};
+use crate::verify::{
+    ClientIdentity, FinishedMessageVerified, SignatureVerificationInput, VerifiedIdentity,
+};
 
 mod client_hello {
     use super::*;
@@ -69,8 +47,8 @@ mod client_hello {
     use crate::crypto::{SelectedCredential, Signer};
     use crate::msgs::{
         CertificateRequestPayload, CertificateStatus, ClientCertificateType, ClientHelloPayload,
-        ClientSessionTicket, Compression, Random, ServerExtensionsInput, ServerHelloPayload,
-        ServerKeyExchange, ServerKeyExchangeParams, ServerKeyExchangePayload,
+        ClientSessionTicket, Compression, Random, ServerExtensions, ServerExtensionsInput,
+        ServerHelloPayload, ServerKeyExchange, ServerKeyExchangeParams, ServerKeyExchangePayload,
     };
     use crate::sealed::Sealed;
     use crate::server::hs::{ClientHelloInput, ExpectClientHello, ServerHandler, Tls12Extensions};
@@ -94,25 +72,25 @@ mod client_hello {
             let mut randoms = st.randoms(&input)?;
             let mut transcript = st
                 .transcript
-                .start(suite.common.hash_provider)?;
+                .start_hash(suite.common.hash_provider);
 
             // -- TLS1.2 only from hereon in --
             transcript.add_message(input.message);
 
             if input
                 .client_hello
-                .extended_master_secret_request
+                .extended_main_secret_request
                 .is_some()
             {
                 st.using_ems = true;
             } else if st.config.require_ems {
-                return Err(PeerIncompatible::ExtendedMasterSecretExtensionRequired.into());
+                return Err(PeerIncompatible::ExtendedMainSecretExtensionRequired.into());
             }
 
             // "RFC 4492 specified that if this extension is missing,
             // it means that only the uncompressed point format is
             // supported"
-            // - <https://datatracker.ietf.org/doc/html/rfc8422#section-5.1.2>
+            // - <https://www.rfc-editor.org/info/rfc8422#section-5.1.2>
             // Static RSA suites do not use EC points; skip for those.
             #[cfg(feature = "legacy-tls12")]
             let need_ec_points = suite.kx != crate::crypto::kx::KeyExchangeAlgorithm::RSA;
@@ -147,6 +125,7 @@ mod client_hello {
                 st.sni.as_ref(),
                 st.using_ems,
                 suite,
+                st.config.current_time()?,
                 &st.config,
             );
 
@@ -181,22 +160,26 @@ mod client_hello {
 
             let mut flight = HandshakeFlightTls12::new(&mut transcript);
 
-            let Tls12Extensions {
-                alpn_protocol,
-                send_ticket,
-            } = emit_server_hello(
-                &mut flight,
+            let extensions = Tls12Extensions::new(
+                input.client_hello,
+                st.extra_exts,
+                &mut ocsp_response,
+                false,
+                st.using_ems,
                 &st.config,
-                output,
+            )?;
+            let alpn_protocol = extensions
+                .common
+                .alpn_protocol()
+                .cloned();
+            let send_ticket = extensions.send_ticket();
+            emit_server_hello(
+                &mut flight,
                 st.session_id,
                 suite,
-                st.using_ems,
-                &mut ocsp_response,
-                input.client_hello,
-                None,
                 &randoms,
-                st.extra_exts,
-            )?;
+                extensions.into_response(output),
+            );
             emit_certificate(&mut flight, &credentials);
             match ocsp_response {
                 None | Some([]) => {}
@@ -209,7 +192,9 @@ mod client_hello {
             let is_static_rsa = false;
 
             #[cfg(feature = "legacy-tls12")]
-            let rsa_premaster_decrypt = credentials.rsa_premaster_decrypt.clone();
+            let rsa_premaster_decrypt = credentials
+                .rsa_premaster_decrypt
+                .clone();
 
             let server_kx = if is_static_rsa {
                 // Static RSA: no ServerKeyExchange.
@@ -234,7 +219,7 @@ mod client_hello {
             let doing_client_auth = emit_certificate_req(&mut flight, &st.config)?;
             emit_server_hello_done(&mut flight);
 
-            flight.finish(output);
+            flight.finish(output)?;
             let hs = HandshakeState {
                 config: st.config,
                 transcript,
@@ -279,6 +264,7 @@ mod client_hello {
         sni: Option<&DnsName<'_>>,
         using_ems: bool,
         suite: &'static Tls12CipherSuite,
+        now: UnixTime,
         config: &ServerConfig,
     ) -> (bool, Option<Tls12ServerSessionValue<'static>>) {
         // First, check for a ticket that decrypts
@@ -321,10 +307,16 @@ mod client_hello {
         };
 
         // Check that the session is compatible with the current connection
-        if !session
-            .common
-            .can_resume(suite.common.suite, sni)
-        {
+        if !session.common.can_resume(
+            suite.common.suite,
+            sni,
+            config.verifier.client_auth_mandatory(),
+        ) {
+            return (ticket, None);
+        }
+
+        if session.common.has_expired(now) {
+            debug!("stored session has expired");
             return (ticket, None);
         }
 
@@ -356,23 +348,27 @@ mod client_hello {
 
         let session_id = input.client_hello.session_id;
         let mut flight = HandshakeFlightTls12::new(&mut transcript);
-        let Tls12Extensions {
-            alpn_protocol,
-            send_ticket,
-        } = emit_server_hello(
-            &mut flight,
+        let extensions = Tls12Extensions::new(
+            input.client_hello,
+            extra_exts,
+            &mut None,
+            true,
+            using_ems,
             &config,
-            output,
+        )?;
+        let alpn_protocol = extensions
+            .common
+            .alpn_protocol()
+            .cloned();
+        let send_ticket = extensions.send_ticket();
+        emit_server_hello(
+            &mut flight,
             session_id,
             suite,
-            using_ems,
-            &mut None,
-            input.client_hello,
-            Some(&resumedata.common),
             &randoms,
-            extra_exts,
-        )?;
-        flight.finish(output);
+            extensions.into_response(output),
+        );
+        flight.finish(output)?;
 
         let mut hs = HandshakeState {
             config,
@@ -420,17 +416,17 @@ mod client_hello {
                 )?;
             }
         }
-        emit_ccs(output);
+        emit_ccs(output)?;
 
         let (dec, encrypter) = secrets.make_cipher_pair(Side::Server);
-        output.send().set_encrypter(
+        output.send().set_encrypter(Encrypter {
             encrypter,
-            secrets
+            limit: secrets
                 .suite()
                 .common
                 .confidentiality_limit,
-        );
-        emit_finished(&secrets, &mut hs.transcript, output, &proof);
+        });
+        emit_finished(&secrets, &mut hs.transcript, output, &proof)?;
 
         Ok(Box::new(ExpectCcs {
             hs,
@@ -443,27 +439,11 @@ mod client_hello {
 
     fn emit_server_hello(
         flight: &mut HandshakeFlightTls12<'_>,
-        config: &ServerConfig,
-        output: &mut dyn Output<'_>,
         session_id: SessionId,
         suite: &'static Tls12CipherSuite,
-        using_ems: bool,
-        ocsp_response: &mut Option<&[u8]>,
-        hello: &ClientHelloPayload,
-        resumedata: Option<&CommonServerSessionValue<'_>>,
         randoms: &ConnectionRandoms,
-        extra_exts: ServerExtensionsInput,
-    ) -> Result<Tls12Extensions, Error> {
-        let (out, extensions) = Tls12Extensions::new(
-            extra_exts,
-            ocsp_response,
-            resumedata,
-            hello,
-            output,
-            using_ems,
-            config,
-        )?;
-
+        extensions: Box<ServerExtensions<'static>>,
+    ) {
         let sh = HandshakeMessagePayload(HandshakePayload::ServerHello(ServerHelloPayload {
             legacy_version: ProtocolVersion::TLSv1_2,
             random: Random::from(randoms.server),
@@ -475,7 +455,6 @@ mod client_hello {
 
         trace!("sending server hello {sh:?}");
         flight.add(sh);
-        Ok(out)
     }
 
     fn emit_certificate(flight: &mut HandshakeFlightTls12<'_>, credentials: &SelectedCredential) {
@@ -531,7 +510,8 @@ mod client_hello {
             return Ok(false);
         }
 
-        let verify_schemes = client_auth.supported_verify_schemes();
+        let mut verify_schemes = client_auth.supported_verify_schemes();
+        verify_schemes.retain(|scheme| scheme.algorithm().is_some());
 
         let names = config
             .verifier
@@ -569,7 +549,7 @@ struct ExpectCertificate {
     rsa_premaster_decrypt: Option<crate::crypto::RsaPremasterDecryptor>,
 }
 
-impl ExpectCertificate {
+impl State<ServerSide> for ExpectCertificate {
     fn handle(
         mut self: Box<Self>,
         Input { message, .. }: Input<'_>,
@@ -591,34 +571,80 @@ impl ExpectCertificate {
 
         trace!("certs {cert_chain:?}");
 
-        let peer_identity = match Identity::from_peer(cert_chain.0, CertificateType::X509)? {
-            None if mandatory => {
-                return Err(PeerMisbehaved::NoCertificatesPresented.into());
-            }
+        match Identity::from_peer(cert_chain.0, CertificateType::X509)? {
+            None if mandatory => Err(PeerMisbehaved::NoCertificatesPresented.into()),
             None => {
                 debug!("client auth requested but no certificate supplied");
                 self.hs.transcript.abandon_client_auth();
-                None
-            }
-            Some(identity) => {
-                let verified = self
-                    .hs
-                    .config
-                    .verifier
-                    .verify_identity(&ClientIdentity {
-                        identity: &identity,
-                        now: self.hs.config.current_time()?,
-                    })?;
-                Some((identity.into_owned(), verified))
-            }
-        };
 
+                Ok(Box::new(ExpectClientKx {
+                    hs: self.hs,
+                    randoms: self.randoms,
+                    suite: self.suite,
+                    server_kx: self.server_kx,
+                    peer_identity: None,
+                    #[cfg(feature = "legacy-tls12")]
+                    rsa_premaster_decrypt: self.rsa_premaster_decrypt,
+                })
+                .into())
+            }
+            Some(identity) => Ok(Box::new(AwaitClientIdentityVerification {
+                hs: self.hs,
+                randoms: self.randoms,
+                suite: self.suite,
+                server_kx: self.server_kx,
+                peer_identity: identity.into_owned(),
+                #[cfg(feature = "legacy-tls12")]
+                rsa_premaster_decrypt: self.rsa_premaster_decrypt,
+            })
+            .into()),
+        }
+    }
+}
+
+impl From<Box<ExpectCertificate>> for ServerState {
+    fn from(value: Box<ExpectCertificate>) -> Self {
+        Self::Tls12(value)
+    }
+}
+
+// --- Verify the client's identity
+struct AwaitClientIdentityVerification {
+    hs: HandshakeState,
+    randoms: ConnectionRandoms,
+    suite: &'static Tls12CipherSuite,
+    server_kx: Option<GroupAndKeyExchange>,
+    peer_identity: Identity<'static>,
+    #[cfg(feature = "legacy-tls12")]
+    rsa_premaster_decrypt: Option<crate::crypto::RsaPremasterDecryptor>,
+}
+
+impl VerifySidePeerIdentity<ServerSide> for AwaitClientIdentityVerification {
+    fn presented_identity(&self) -> Result<ClientIdentity<'static, '_>, Error> {
+        Ok(ClientIdentity {
+            identity: &self.peer_identity,
+            now: self.hs.config.current_time()?,
+        })
+    }
+
+    fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error> {
+        self.hs
+            .config
+            .verifier
+            .verify_identity(&self.presented_identity()?)
+    }
+
+    fn continue_with(
+        self: Box<Self>,
+        peer_identity: VerifiedIdentity<'static>,
+        _output: &mut dyn Output<'_>,
+    ) -> Result<ServerState, Error> {
         Ok(Box::new(ExpectClientKx {
             hs: self.hs,
             randoms: self.randoms,
             suite: self.suite,
             server_kx: self.server_kx,
-            peer_identity,
+            peer_identity: Some(peer_identity),
             #[cfg(feature = "legacy-tls12")]
             rsa_premaster_decrypt: self.rsa_premaster_decrypt,
         })
@@ -626,9 +652,9 @@ impl ExpectCertificate {
     }
 }
 
-impl From<Box<ExpectCertificate>> for ServerState {
-    fn from(value: Box<ExpectCertificate>) -> Self {
-        Self::Tls12(Tls12State::Certificate(value))
+impl From<Box<AwaitClientIdentityVerification>> for ServerState {
+    fn from(value: Box<AwaitClientIdentityVerification>) -> Self {
+        Self::VerifyClientIdentity(value as Box<dyn VerifySidePeerIdentity<ServerSide>>)
     }
 }
 
@@ -638,12 +664,12 @@ struct ExpectClientKx {
     randoms: ConnectionRandoms,
     suite: &'static Tls12CipherSuite,
     server_kx: Option<GroupAndKeyExchange>,
-    peer_identity: Option<(Identity<'static>, PeerVerified)>,
+    peer_identity: Option<VerifiedIdentity<'static>>,
     #[cfg(feature = "legacy-tls12")]
     rsa_premaster_decrypt: Option<crate::crypto::RsaPremasterDecryptor>,
 }
 
-impl ExpectClientKx {
+impl State<ServerSide> for ExpectClientKx {
     fn handle(
         mut self: Box<Self>,
         Input { message, .. }: Input<'_>,
@@ -663,17 +689,18 @@ impl ExpectClientKx {
         let secrets = {
             #[cfg(feature = "legacy-tls12")]
             if self.suite.kx == crate::crypto::kx::KeyExchangeAlgorithm::RSA {
-                let decryptor = self.rsa_premaster_decrypt.ok_or_else(|| {
-                    Error::General("static RSA CKE without decryptor".into())
-                })?;
+                let decryptor = self
+                    .rsa_premaster_decrypt
+                    .ok_or_else(|| Error::General("static RSA CKE without decryptor".into()))?;
                 let ciphertext =
                     crate::crypto::legacy_rsa::parse_rsa_encrypted_premaster(client_kx.bytes())?;
                 let premaster = decryptor.decrypt_premaster(&ciphertext);
                 ConnectionSecrets::from_premaster(&premaster, ems_seed, self.randoms, self.suite)
             } else {
-                let server_kx = self.server_kx.take().ok_or_else(|| {
-                    Error::General("missing ephemeral KX state".into())
-                })?;
+                let server_kx = self
+                    .server_kx
+                    .take()
+                    .ok_or_else(|| Error::General("missing ephemeral KX state".into()))?;
                 let peer_kx_params = tls12::decode_kx_params::<ClientKeyExchangeParams>(
                     self.suite.kx,
                     client_kx.bytes(),
@@ -690,9 +717,10 @@ impl ExpectClientKx {
             }
             #[cfg(not(feature = "legacy-tls12"))]
             {
-                let server_kx = self.server_kx.take().ok_or_else(|| {
-                    Error::General("missing ephemeral KX state".into())
-                })?;
+                let server_kx = self
+                    .server_kx
+                    .take()
+                    .ok_or_else(|| Error::General("missing ephemeral KX state".into()))?;
                 let peer_kx_params = tls12::decode_kx_params::<ClientKeyExchangeParams>(
                     self.suite.kx,
                     client_kx.bytes(),
@@ -716,11 +744,10 @@ impl ExpectClientKx {
         );
 
         match self.peer_identity {
-            Some((peer_identity, peer_verified)) => Ok(Box::new(ExpectCertificateVerify {
+            Some(peer_identity) => Ok(Box::new(ExpectCertificateVerify {
                 hs: self.hs,
                 secrets,
                 peer_identity,
-                _peer_verified: peer_verified,
             })
             .into()),
             None => Ok(Box::new(ExpectCcs {
@@ -736,7 +763,7 @@ impl ExpectClientKx {
 
 impl From<Box<ExpectClientKx>> for ServerState {
     fn from(value: Box<ExpectClientKx>) -> Self {
-        Self::Tls12(Tls12State::ClientKx(value))
+        Self::Tls12(value)
     }
 }
 
@@ -744,11 +771,10 @@ impl From<Box<ExpectClientKx>> for ServerState {
 struct ExpectCertificateVerify {
     hs: HandshakeState,
     secrets: ConnectionSecrets,
-    peer_identity: Identity<'static>,
-    _peer_verified: PeerVerified,
+    peer_identity: VerifiedIdentity<'static>,
 }
 
-impl ExpectCertificateVerify {
+impl State<ServerSide> for ExpectCertificateVerify {
     fn handle(
         mut self: Box<Self>,
         Input { message, .. }: Input<'_>,
@@ -793,7 +819,7 @@ impl ExpectCertificateVerify {
 
 impl From<Box<ExpectCertificateVerify>> for ServerState {
     fn from(value: Box<ExpectCertificateVerify>) -> Self {
-        Self::Tls12(Tls12State::CertificateVerify(value))
+        Self::Tls12(value)
     }
 }
 
@@ -801,11 +827,11 @@ impl From<Box<ExpectCertificateVerify>> for ServerState {
 struct ExpectCcs {
     hs: HandshakeState,
     secrets: ConnectionSecrets,
-    peer_identity: Option<Identity<'static>>,
-    resuming_decrypter: Option<Box<dyn MessageDecrypter>>,
+    peer_identity: Option<VerifiedIdentity<'static>>,
+    resuming_decrypter: Option<Box<dyn RecordDecrypter>>,
 }
 
-impl ExpectCcs {
+impl State<ServerSide> for ExpectCcs {
     fn handle(
         self: Box<Self>,
         input: Input<'_>,
@@ -838,7 +864,7 @@ impl ExpectCcs {
         output
             .receive()
             .decrypt_state
-            .set_message_decrypter(decrypter, &proof);
+            .set_record_decrypter(decrypter, &proof);
 
         Ok(Box::new(ExpectFinished {
             hs: self.hs,
@@ -853,11 +879,10 @@ impl ExpectCcs {
 
 impl From<Box<ExpectCcs>> for ServerState {
     fn from(value: Box<ExpectCcs>) -> Self {
-        Self::Tls12(Tls12State::ChangeCipherSpec(value))
+        Self::Tls12(value)
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct Tls12ServerSessionValue<'a> {
     common: CommonServerSessionValue<'a>,
     master_secret: ZeroizingCow<'a, 48>,
@@ -911,7 +936,6 @@ impl<'a> From<Tls12ServerSessionValue<'a>> for ServerSessionValue<'a> {
     }
 }
 
-#[derive(Debug)]
 enum ZeroizingCow<'a, const N: usize> {
     Borrowed(&'a [u8; N]),
     Owned([u8; N]),
@@ -939,7 +963,7 @@ fn emit_ticket(
     secrets: &ConnectionSecrets,
     transcript: &mut HandshakeHash,
     using_ems: bool,
-    peer_identity: Option<&Identity<'static>>,
+    peer_identity: Option<&VerifiedIdentity<'static>>,
     alpn_protocol: Option<&ApplicationProtocol<'_>>,
     sni: Option<&DnsName<'static>>,
     resumption_data: Vec<u8>,
@@ -955,21 +979,31 @@ fn emit_ticket(
             alpn_protocol.map(|p| p.to_owned()),
             resumption_data,
             now,
+            MAX_TICKET_LIFETIME,
         ),
         secrets.master_secret(),
         using_ems,
     ))
-    .get_encoding();
+    .encoding();
 
     // If we can't produce a ticket for some reason, we can't
     // report an error. Send an empty one.
-    let ticket = ticketer
-        .encrypt(&plain)
-        .unwrap_or_default();
+    let ticket = match ticketer.encrypt(&plain) {
+        Some(ticket) if ticket.len() > NewSessionTicketPayload::MAX_TICKET_LEN => {
+            warn!(
+                "not issuing a {}-byte ticket: over the {}-byte limit",
+                ticket.len(),
+                NewSessionTicketPayload::MAX_TICKET_LEN
+            );
+            Vec::new()
+        }
+        Some(ticket) => ticket,
+        None => Vec::new(),
+    };
     let ticket_lifetime = ticketer.lifetime();
 
     let m = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
         payload: MessagePayload::handshake(HandshakeMessagePayload(
             HandshakePayload::NewSessionTicket(NewSessionTicketPayload::new(
                 ticket_lifetime,
@@ -979,18 +1013,18 @@ fn emit_ticket(
     };
 
     transcript.add_message(&m);
-    output.send_msg(m, false);
+    output.send_msg(m, false)?;
     Ok(())
 }
 
-fn emit_ccs(output: &mut dyn Output<'_>) {
+fn emit_ccs(output: &mut dyn Output<'_>) -> Result<(), Error> {
     output.send_msg(
         Message {
-            version: ProtocolVersion::TLSv1_2,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
             payload: MessagePayload::ChangeCipherSpec(ChangeCipherSpecPayload {}),
         },
         false,
-    );
+    )
 }
 
 fn emit_finished(
@@ -998,31 +1032,31 @@ fn emit_finished(
     transcript: &mut HandshakeHash,
     output: &mut dyn Output<'_>,
     proof: &HandshakeAlignedProof,
-) {
+) -> Result<(), Error> {
     let vh = transcript.current_hash();
     let verify_data = secrets.server_verify_data(&vh, proof);
     let verify_data_payload = Payload::Borrowed(&verify_data);
 
     let f = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
         payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::Finished(
             verify_data_payload,
         ))),
     };
 
     transcript.add_message(&f);
-    output.send_msg(f, true);
+    output.send_msg(f, true)
 }
 
 pub(super) struct ExpectFinished {
     hs: HandshakeState,
     secrets: ConnectionSecrets,
-    peer_identity: Option<Identity<'static>>,
+    peer_identity: Option<VerifiedIdentity<'static>>,
     resuming: bool,
-    pending_encrypter: Option<Box<dyn MessageEncrypter>>,
+    pending_encrypter: Option<Box<dyn RecordEncrypter>>,
 }
 
-impl ExpectFinished {
+impl State<ServerSide> for ExpectFinished {
     fn handle(
         mut self: Box<Self>,
         input: Input<'_>,
@@ -1043,7 +1077,7 @@ impl ExpectFinished {
 
         let fin_verified =
             match ConstantTimeEq::ct_eq(&expect_verify_data[..], finished.bytes()).into() {
-                true => verify::FinishedMessageVerified::assertion(),
+                true => FinishedMessageVerified::assertion(),
                 false => {
                     return Err(PeerMisbehaved::IncorrectFinished.into());
                 }
@@ -1059,6 +1093,7 @@ impl ExpectFinished {
                     self.hs.alpn_protocol.clone(),
                     self.hs.resumption_data.to_vec(),
                     self.hs.config.current_time()?,
+                    STATEFUL_SESSION_LIFETIME,
                 ),
                 self.secrets.master_secret(),
                 self.hs.using_ems,
@@ -1066,7 +1101,7 @@ impl ExpectFinished {
 
             let worked = self.hs.config.session_storage.put(
                 ServerSessionKey::from(&self.hs.session_id),
-                value.get_encoding(),
+                value.encoding(),
             );
             if worked {
                 debug!("Session saved");
@@ -1098,15 +1133,16 @@ impl ExpectFinished {
                     )?;
                 }
             }
-            emit_ccs(output);
-            output.send().set_encrypter(
+            emit_ccs(output)?;
+            output.send().set_encrypter(Encrypter {
                 encrypter,
-                self.secrets
+                limit: self
+                    .secrets
                     .suite()
                     .common
                     .confidentiality_limit,
-            );
-            emit_finished(&self.secrets, &mut self.hs.transcript, output, &proof);
+            });
+            emit_finished(&self.secrets, &mut self.hs.transcript, output, &proof)?;
         }
 
         if let Some(identity) = self.peer_identity {
@@ -1122,7 +1158,7 @@ impl ExpectFinished {
                     .extract_secrets(Side::Server)
             });
 
-        output.output(OutputEvent::ExtendedMasterSecret(self.hs.using_ems));
+        output.output(OutputEvent::ExtendedMainSecret(self.hs.using_ems));
         output.output(OutputEvent::Exporter(self.secrets.into_exporter()));
         output.start_traffic();
 
@@ -1136,7 +1172,7 @@ impl ExpectFinished {
 
 impl From<Box<ExpectFinished>> for ServerState {
     fn from(value: Box<ExpectFinished>) -> Self {
-        Self::Tls12(Tls12State::Finished(value))
+        Self::Tls12(value)
     }
 }
 
@@ -1155,19 +1191,21 @@ struct HandshakeState {
 pub(super) struct ExpectTraffic {
     // only `Some` if `config.enable_secret_extraction` is true
     extracted_secrets: Option<Result<PartiallyExtractedSecrets, Error>>,
-    _fin_verified: verify::FinishedMessageVerified,
+    _fin_verified: FinishedMessageVerified,
 }
 
 impl ExpectTraffic {}
 
-impl ExpectTraffic {
+impl State<ServerSide> for ExpectTraffic {
     fn handle<'m>(
         self: Box<Self>,
         Input { message, .. }: Input<'m>,
         output: &mut dyn Output<'m>,
     ) -> Result<ServerState, Error> {
         match message.payload {
-            MessagePayload::ApplicationData(payload) => output.received_plaintext(payload),
+            MessagePayload::ApplicationData(payload) => {
+                output.received_plaintext(DataKind::Traffic(payload))
+            }
             payload => {
                 return Err(inappropriate_message(
                     &payload,
@@ -1178,7 +1216,11 @@ impl ExpectTraffic {
         Ok(self.into())
     }
 
-    pub(super) fn into_external_state(
+    fn is_traffic(&self) -> bool {
+        true
+    }
+
+    fn into_external_state(
         mut self: Box<Self>,
         _send_keys: &Option<Box<KeyScheduleTrafficSend>>,
     ) -> Result<(PartiallyExtractedSecrets, Box<dyn KernelState + 'static>), Error> {
@@ -1207,7 +1249,7 @@ impl KernelState for ExpectTraffic {
 
 impl From<Box<ExpectTraffic>> for ServerState {
     fn from(value: Box<ExpectTraffic>) -> Self {
-        Self::Tls12(Tls12State::Traffic(value))
+        Self::Tls12(value)
     }
 }
 

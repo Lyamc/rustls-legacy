@@ -8,8 +8,8 @@ use crate::crypto::{CryptoProvider, Identity, SignatureScheme, WebPkiSupportedAl
 use crate::error::ApiMisuse;
 use crate::sync::Arc;
 use crate::verify::{
-    HandshakeSignatureValid, PeerVerified, ServerIdentity, ServerVerifier,
-    SignatureVerificationInput,
+    HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
+    VerifiedIdentity,
 };
 use crate::webpki::verify::{
     ParsedCertificate, verify_identity_signed_by_trust_anchor_impl, verify_tls12_signature,
@@ -86,11 +86,14 @@ impl ServerVerifierBuilder {
         self
     }
 
-    /// Enforce the CRL nextUpdate field (i.e. expiration)
+    /// Enforce the CRL validity period.
     ///
     /// If CRLs are provided with [`with_crls`][Self::with_crls] and the verification time is
-    /// beyond the time in the CRL nextUpdate field, it is expired and treated as an error condition.
-    /// Overrides the default behavior where expired CRLs are not treated as an error condition.
+    /// before the time in the CRL `thisUpdate` field, or beyond the time in the CRL `nextUpdate`
+    /// field, it is treated as an error condition.
+    ///
+    /// Overrides the default behavior where CRLs outside their validity period are not treated
+    /// as an error condition.
     ///
     /// If no CRLs are provided then this setting has no effect as revocation status checks
     /// are not performed.
@@ -102,10 +105,7 @@ impl ServerVerifierBuilder {
     /// Build a server certificate verifier, allowing control over the root certificates to use as
     /// trust anchors, and to control how server certificate revocation checking is performed.
     ///
-    /// If `with_signature_verification_algorithms` was not called on the builder, a default set of
-    /// signature verification algorithms is used, controlled by the selected [`crypto::CryptoProvider`].
-    ///
-    /// Once built, the provided `Arc<dyn ServerVerifier>` can be used with a Rustls
+    /// Once built, the provided `WebPkiServerVerifier` can be used with a Rustls
     /// [`ClientConfig`] to configure server certificate validation using
     /// [`with_webpki_verifier`][ConfigBuilder<ClientConfig, WantsVerifier>::with_webpki_verifier].
     ///
@@ -129,7 +129,7 @@ impl ServerVerifierBuilder {
     }
 }
 
-/// Default `ServerVerifier`, see the trait impl for more information.
+/// Default [`ServerVerifier`], see the trait impl for more information.
 #[derive(Debug, Hash)]
 pub struct WebPkiServerVerifier {
     roots: Arc<RootCertStore>,
@@ -201,7 +201,8 @@ impl WebPkiServerVerifier {
 
 impl ServerVerifier for WebPkiServerVerifier {
     /// Will verify the certificate is valid in the following ways:
-    /// - Signed by a trusted `RootCertStore` CA
+    ///
+    /// - Signed by a trusted [`RootCertStore`] CA
     /// - Not Expired
     /// - Valid for DNS entry
     /// - Valid revocation status (if applicable).
@@ -210,7 +211,10 @@ impl ServerVerifier for WebPkiServerVerifier {
     /// each certificate in the chain to a root CA (excluding the root itself), or only the
     /// end entity certificate. Similarly, unknown revocation status may be treated as an error
     /// or allowed based on configuration.
-    fn verify_identity(&self, identity: &ServerIdentity<'_>) -> Result<PeerVerified, Error> {
+    fn verify_identity<'a>(
+        &self,
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
         let certificates = match identity.identity {
             Identity::X509(certificates) => certificates,
             Identity::RawPublicKey(_) => {
@@ -239,7 +243,7 @@ impl ServerVerifier for WebPkiServerVerifier {
 
         // Note: we use the crate-internal `_impl` fn here in order to provide revocation
         // checking information, if applicable.
-        verify_identity_signed_by_trust_anchor_impl(
+        let expiry = verify_identity_signed_by_trust_anchor_impl(
             &cert,
             &self.roots,
             &certificates.intermediates,
@@ -249,7 +253,10 @@ impl ServerVerifier for WebPkiServerVerifier {
         )?;
 
         verify_server_name(&cert, identity.server_name)?;
-        Ok(PeerVerified::assertion())
+        Ok(VerifiedIdentity::assertion(
+            identity.identity.clone(),
+            Some(expiry),
+        ))
     }
 
     fn verify_tls12_signature(

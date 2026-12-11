@@ -8,14 +8,14 @@ use zeroize::Zeroizing;
 
 use crate::common_state::{Protocol, Side};
 use crate::conn::{ConnectionRandoms, Exporter};
-use crate::crypto::cipher::{
-    AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
-};
 #[cfg(feature = "legacy-tls12")]
 use crate::crypto::cipher::Tls12CbcMacAlgorithm;
+use crate::crypto::cipher::{
+    AeadKey, KeyBlockShape, RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm,
+};
 use crate::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm};
 use crate::crypto::tls12::PrfSecret;
-use crate::crypto::{self, SignatureScheme, hash};
+use crate::crypto::{self, CipherSuite, SignatureAlgorithm, SignatureScheme, hash};
 use crate::enums::ProtocolVersion;
 use crate::error::{ApiMisuse, Error, InvalidMessage};
 use crate::msgs::{Codec, HandshakeAlignedProof, KxDecode, Reader};
@@ -65,8 +65,9 @@ pub struct Tls12CipherSuite {
     /// The precise scheme used is then chosen from this set by the selected authentication key.
     pub sign: &'static [SignatureScheme],
 
-    /// How to produce a [`MessageDecrypter`] or [`MessageEncrypter`]
-    /// from raw key material for AEAD suites.
+    /// How to produce a [`RecordDecrypter`] or [`RecordEncrypter`] from raw key material.
+    ///
+    /// For CBC+HMAC legacy suites, this is unused; see [`Self::cbc_mac_alg`].
     pub aead_alg: &'static dyn Tls12AeadAlgorithm,
 
     /// CBC+HMAC bulk algorithm for legacy suites.
@@ -120,12 +121,42 @@ impl Suite for Tls12CipherSuite {
         self.kx == kxa
     }
 
-    /// Return true if this suite is usable for a key only offering `sig_alg`
-    /// signatures.
+    fn filter_signature_schemes(
+        schemes: &mut Vec<SignatureScheme>,
+        client: &[CipherSuite],
+        server: &[&'static Self],
+    ) {
+        let mut algorithms = SignatureAlgorithmSet::default();
+        for &suite in server {
+            if !client.contains(&suite.suite()) {
+                continue;
+            }
+
+            for &scheme in suite.sign {
+                let Some(alg) = scheme.algorithm() else {
+                    continue;
+                };
+
+                algorithms.insert(alg);
+            }
+        }
+
+        schemes.retain(|scheme| {
+            scheme
+                .algorithm()
+                .is_some_and(|alg| algorithms.contains(alg))
+        });
+    }
+
+    /// Return true if this suite is usable for a key only offering `scheme` signatures.
     fn usable_for_signature_scheme(&self, scheme: SignatureScheme) -> bool {
+        let Some(alg) = scheme.algorithm() else {
+            return false;
+        };
+
         self.sign
             .iter()
-            .any(|s| s.algorithm() == scheme.algorithm())
+            .any(|s| s.algorithm() == Some(alg))
     }
 
     fn common(&self) -> &CipherSuiteCommon {
@@ -235,7 +266,9 @@ impl ConnectionSecrets {
             seed.as_ref(),
         );
         let master_secret = Zeroizing::new(master_secret);
-        let master_secret_prf = suite.prf_provider.new_secret(&master_secret);
+        let master_secret_prf = suite
+            .prf_provider
+            .new_secret(&master_secret);
 
         Self {
             randoms,
@@ -268,9 +301,9 @@ impl ConnectionSecrets {
         self.suite.aead_alg.key_block_shape()
     }
 
-    /// Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
+    /// Make a `RecordCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
-    pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
+    pub(crate) fn make_cipher_pair(&self, side: Side) -> RecordCipherPair {
         // Make a key block, and chop it up (RFC 5246 A.6 order).
         let key_block = self.make_key_block();
         let shape = self.key_block_shape();
@@ -483,7 +516,29 @@ fn join_randoms(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
     randoms
 }
 
-type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
+type RecordCipherPair = (Box<dyn RecordDecrypter>, Box<dyn RecordEncrypter>);
+
+/// A compact set of [`SignatureAlgorithm`]s.
+///
+/// `SignatureScheme::algorithm()` only ever yields the handful of algorithms
+/// defined in [`SignatureAlgorithm`] (all with discriminants below 16), so a
+/// single word bitset suffices.
+#[derive(Clone, Copy, Default)]
+struct SignatureAlgorithmSet(u16);
+
+impl SignatureAlgorithmSet {
+    fn insert(&mut self, alg: SignatureAlgorithm) {
+        self.0 |= Self::bit(alg);
+    }
+
+    fn contains(&self, alg: SignatureAlgorithm) -> bool {
+        self.0 & Self::bit(alg) != 0
+    }
+
+    fn bit(alg: SignatureAlgorithm) -> u16 {
+        1 << (u8::from(alg) & 0xf)
+    }
+}
 
 pub(crate) fn decode_kx_params<'a, T: KxDecode<'a>>(
     kx_algorithm: KeyExchangeAlgorithm,
@@ -502,19 +557,12 @@ pub(crate) const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::TEST_PROVIDER;
-    use crate::crypto::kx::NamedGroup;
+    use crate::crypto::test_provider::KEY_EXCHANGE_GROUP;
     use crate::msgs::{ServerEcdhParams, ServerKeyExchangeParams};
 
     #[test]
     fn server_ecdhe_remaining_bytes() {
-        let Some(kx_group) =
-            TEST_PROVIDER.find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
-        else {
-            return;
-        };
-
-        let key = kx_group.start().unwrap();
+        let key = KEY_EXCHANGE_GROUP.start().unwrap();
         let server_params = ServerEcdhParams::new(&*key);
         let mut server_buf = Vec::new();
         server_params.encode(&mut server_buf);

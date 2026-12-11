@@ -42,7 +42,7 @@ impl Codec<'_> for ServerHelloPayload {
             let suite = CipherSuite::read(r)?;
             let compression = Compression::read(r)?;
 
-            // RFC5246:
+            // RFC 5246:
             // "The presence of extensions can be detected by determining whether
             //  there are bytes following the compression_method field at the end of
             //  the ServerHello."
@@ -98,62 +98,62 @@ impl DerefMut for ServerHelloPayload {
 
 extension_struct! {
     pub(crate) struct ServerExtensions<'a> {
-        /// Supported EC point formats (RFC4492)
+        /// Supported EC point formats (RFC 4492)
         ExtensionType::ECPointFormats =>
             pub(crate) ec_point_formats: Option<SupportedEcPointFormats>,
 
-        /// Server name indication acknowledgement (RFC6066)
+        /// Server name indication acknowledgement (RFC 6066)
         ExtensionType::ServerName =>
             pub(crate) server_name_ack: Option<()>,
 
-        /// Session ticket acknowledgement (RFC5077)
+        /// Session ticket acknowledgement (RFC 5077)
         ExtensionType::SessionTicket =>
             pub(crate) session_ticket_ack: Option<()>,
 
         ExtensionType::RenegotiationInfo =>
             pub(crate) renegotiation_info: Option<SizedPayload<'a, u8>>,
 
-        /// Selected ALPN protocol (RFC7301)
+        /// Selected ALPN protocol (RFC 7301)
         ExtensionType::ALProtocolNegotiation =>
             pub(crate) selected_protocol: Option<SingleProtocolName>,
 
-        /// Key exchange server share (RFC8446)
+        /// Key exchange server share (RFC 9846)
         ExtensionType::KeyShare =>
             pub(crate) key_share: Option<KeyShareEntry>,
 
-        /// Selected preshared key index (RFC8446)
+        /// Selected preshared key index (RFC 9846)
         ExtensionType::PreSharedKey =>
             pub(crate) preshared_key: Option<u16>,
 
-        /// Required client certificate type (RFC7250)
+        /// Required client certificate type (RFC 7250)
         ExtensionType::ClientCertificateType =>
             pub(crate) client_certificate_type: Option<CertificateType>,
 
-        /// Selected server certificate type (RFC7250)
+        /// Selected server certificate type (RFC 7250)
         ExtensionType::ServerCertificateType =>
             pub(crate) server_certificate_type: Option<CertificateType>,
 
-        /// Extended master secret is in use (RFC7627)
-        ExtensionType::ExtendedMasterSecret =>
-            pub(crate) extended_master_secret_ack: Option<()>,
+        /// Extended main secret is in use (RFC 7627, as renamed by RFC 9846)
+        ExtensionType::ExtendedMainSecret =>
+            pub(crate) extended_main_secret_ack: Option<()>,
 
-        /// Certificate status acknowledgement (RFC6066)
+        /// Certificate status acknowledgement (RFC 6066)
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request_ack: Option<()>,
 
-        /// Selected TLS version (RFC8446)
+        /// Selected TLS version (RFC 9846)
         ExtensionType::SupportedVersions =>
             pub(crate) selected_version: Option<ProtocolVersion>,
 
-        /// QUIC transport parameters (RFC9001)
+        /// QUIC transport parameters (RFC 9001)
         ExtensionType::TransportParameters =>
             pub(crate) transport_parameters: Option<Payload<'a>>,
 
-        /// Early data is accepted (RFC8446)
+        /// Early data is accepted (RFC 9846)
         ExtensionType::EarlyData =>
             pub(crate) early_data_ack: Option<()>,
 
-        /// Ticket request hint (RFC9149)
+        /// Ticket request hint (RFC 9149)
         ExtensionType::TicketRequest =>
             pub(crate) ticket_request: Option<ServerTicketRequestHint>,
 
@@ -177,7 +177,7 @@ impl ServerExtensions<'_> {
             preshared_key,
             client_certificate_type,
             server_certificate_type,
-            extended_master_secret_ack,
+            extended_main_secret_ack,
             certificate_status_request_ack,
             selected_version,
             transport_parameters,
@@ -196,7 +196,7 @@ impl ServerExtensions<'_> {
             preshared_key,
             client_certificate_type,
             server_certificate_type,
-            extended_master_secret_ack,
+            extended_main_secret_ack,
             certificate_status_request_ack,
             selected_version,
             transport_parameters: transport_parameters.map(|x| x.into_owned()),
@@ -205,6 +205,15 @@ impl ServerExtensions<'_> {
             encrypted_client_hello_ack,
             unknown_extensions,
         }
+    }
+
+    /// Every extension type present in this message.
+    pub(crate) fn received_types(&self) -> impl Iterator<Item = ExtensionType> + '_ {
+        self.collect_used().into_iter().chain(
+            self.unknown_extensions
+                .iter()
+                .map(|ext| ExtensionType::from(*ext)),
+        )
     }
 }
 
@@ -228,7 +237,124 @@ impl<'a> Codec<'a> for ServerExtensions<'a> {
             out.read_one(&mut sub, |unknown| checker.check(unknown))?;
         }
 
-        out.unknown_extensions = checker.0;
+        out.unknown_extensions = checker.into_btreeset();
+        Ok(out)
+    }
+}
+
+extension_struct! {
+    /// The extensions carried in a TLS 1.3 EncryptedExtensions message.
+    pub(crate) struct EncryptedExtensions<'a> {
+        /// Server name indication acknowledgement (RFC 6066)
+        ExtensionType::ServerName =>
+            pub(crate) server_name_ack: Option<()>,
+
+        /// Selected ALPN protocol (RFC 7301)
+        ExtensionType::ALProtocolNegotiation =>
+            pub(crate) selected_protocol: Option<SingleProtocolName>,
+
+        /// Required client certificate type (RFC 7250)
+        ExtensionType::ClientCertificateType =>
+            pub(crate) client_certificate_type: Option<CertificateType>,
+
+        /// Selected server certificate type (RFC 7250)
+        ExtensionType::ServerCertificateType =>
+            pub(crate) server_certificate_type: Option<CertificateType>,
+
+        /// QUIC transport parameters (RFC 9001)
+        ExtensionType::TransportParameters =>
+            pub(crate) transport_parameters: Option<Payload<'a>>,
+
+        /// Early data is accepted (RFC 9846)
+        ExtensionType::EarlyData =>
+            pub(crate) early_data_ack: Option<()>,
+
+        /// Ticket request hint (RFC 9149)
+        ExtensionType::TicketRequest =>
+            pub(crate) ticket_request: Option<ServerTicketRequestHint>,
+
+        /// Encrypted inner client hello response (RFC 9849)
+        ExtensionType::EncryptedClientHello =>
+            pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
+    } + {
+        pub(crate) unknown_extensions: BTreeSet<u16>,
+    }
+}
+
+impl EncryptedExtensions<'_> {
+    pub(crate) fn into_owned(self) -> EncryptedExtensions<'static> {
+        let Self {
+            server_name_ack,
+            selected_protocol,
+            client_certificate_type,
+            server_certificate_type,
+            transport_parameters,
+            early_data_ack,
+            ticket_request,
+            encrypted_client_hello_ack,
+            unknown_extensions,
+        } = self;
+        EncryptedExtensions {
+            server_name_ack,
+            selected_protocol,
+            client_certificate_type,
+            server_certificate_type,
+            transport_parameters: transport_parameters.map(|x| x.into_owned()),
+            early_data_ack,
+            ticket_request,
+            encrypted_client_hello_ack,
+            unknown_extensions,
+        }
+    }
+
+    /// Every extension type present in this message.
+    pub(crate) fn received_types(&self) -> impl Iterator<Item = ExtensionType> + '_ {
+        self.collect_used().into_iter().chain(
+            self.unknown_extensions
+                .iter()
+                .map(|ext| ExtensionType::from(*ext)),
+        )
+    }
+
+    /// Recognized EncryptedExtensions that we do not process.
+    ///
+    /// These are extensions that are defined for the EncryptedExtensions message type,
+    /// have a recognized extension type constant, that we ignore if received instead
+    /// of processing into struct fields.
+    ///
+    /// See RFC 9846 section 4.3 Table 1, plus `max_fragment_length` per its IANA
+    /// "TLS 1.3" registry entry (carried over from RFC 9846 section 4.3).
+    pub(super) const UNPROCESSED: &'static [ExtensionType] = &[
+        ExtensionType::MaxFragmentLength,
+        ExtensionType::EllipticCurves,
+        ExtensionType::UseSRTP,
+        ExtensionType::Heartbeat,
+    ];
+}
+
+impl<'a> Codec<'a> for EncryptedExtensions<'a> {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        let extensions = LengthPrefixedBuffer::new(ListLength::U16, bytes);
+
+        for ext in Self::ALL_EXTENSIONS {
+            self.encode_one(*ext, extensions.buf);
+        }
+    }
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
+        let mut out = Self::default();
+        let mut checker = DuplicateExtensionChecker::new();
+
+        let len = usize::from(u16::read(r)?);
+        let mut sub = r.sub(len)?;
+
+        while sub.any_left() {
+            out.read_one(&mut sub, |unknown| {
+                checker.check_unprocessed(unknown, Self::UNPROCESSED)
+            })?;
+        }
+
+        out.unknown_extensions = checker.into_btreeset();
         Ok(out)
     }
 }
@@ -236,7 +362,7 @@ impl<'a> Codec<'a> for ServerExtensions<'a> {
 /// Representation of the ECHEncryptedExtensions extension specified in
 /// [RFC 9849 Section 5].
 ///
-/// [RFC 9849 Section 5]: <https://datatracker.ietf.org/doc/html/rfc9849#section-5>
+/// [RFC 9849 Section 5]: <https://www.rfc-editor.org/info/rfc9849#section-5>
 #[derive(Clone, Debug)]
 pub(crate) struct ServerEncryptedClientHello {
     pub(crate) retry_configs: Vec<EchConfigPayload>,
@@ -313,15 +439,39 @@ impl Codec<'_> for EchConfigPayload {
 pub(crate) struct EchConfigContents {
     pub key_config: HpkeKeyConfig,
     pub maximum_name_length: u8,
-    pub public_name: DnsName<'static>,
+    public_name: SizedPayload<'static, u8, MaybeEmpty>,
     pub extensions: Vec<EchConfigExtension>,
 }
 
 impl EchConfigContents {
+    pub(crate) fn new(
+        key_config: HpkeKeyConfig,
+        maximum_name_length: u8,
+        public_name: &DnsName<'_>,
+    ) -> Self {
+        let public_name: &str = public_name.as_ref();
+        Self {
+            key_config,
+            maximum_name_length,
+            public_name: SizedPayload::from(public_name.as_bytes().to_vec()),
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Returns the `public_name`, or `None` if RFC 9849 section 6.1.7 says to ignore this config.
+    ///
+    /// `DnsName` rejects names whose final label looks like an IPv4 address, but not a trailing dot.
+    pub(crate) fn public_name(&self) -> Option<DnsName<'_>> {
+        match self.public_name.bytes() {
+            [.., b'.'] => None,
+            name => DnsName::try_from(name).ok(),
+        }
+    }
+
     /// Returns true if there is more than one extension of a given
     /// type.
     pub(crate) fn has_duplicate_extension(&self) -> bool {
-        has_duplicates::<_, _, u16>(
+        has_duplicates(
             self.extensions
                 .iter()
                 .map(|ext| ext.ext_type()),
@@ -341,9 +491,7 @@ impl Codec<'_> for EchConfigContents {
     fn encode(&self, bytes: &mut Vec<u8>) {
         self.key_config.encode(bytes);
         self.maximum_name_length.encode(bytes);
-        let dns_name = &self.public_name.borrow();
-        SizedPayload::<u8, MaybeEmpty>::from(Payload::Borrowed(dns_name.as_ref().as_ref()))
-            .encode(bytes);
+        self.public_name.encode(bytes);
         self.extensions.encode(bytes);
     }
 
@@ -351,11 +499,7 @@ impl Codec<'_> for EchConfigContents {
         Ok(Self {
             key_config: HpkeKeyConfig::read(r)?,
             maximum_name_length: u8::read(r)?,
-            public_name: {
-                DnsName::try_from(SizedPayload::<u8, MaybeEmpty>::read(r)?.bytes())
-                    .map_err(|_| InvalidMessage::InvalidServerName)?
-                    .to_owned()
-            },
+            public_name: SizedPayload::read(r)?.into_owned(),
             extensions: Vec::read(r)?,
         })
     }
@@ -446,6 +590,24 @@ impl UnknownExtension {
     }
 }
 
+/// RFC 9149: ServerTicketRequestHint extension payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ServerTicketRequestHint {
+    pub(crate) expected_count: u8,
+}
+
+impl Codec<'_> for ServerTicketRequestHint {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.expected_count.encode(bytes);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
+        Ok(Self {
+            expected_count: u8::read(r)?,
+        })
+    }
+}
+
 static ZERO_RANDOM: Random = Random([0u8; 32]);
 
 #[cfg(test)]
@@ -498,26 +660,8 @@ mod tests {
                 }],
             },
             maximum_name_length: 0,
-            public_name: DnsName::try_from("example.com").unwrap(),
+            public_name: SizedPayload::from(b"example.com".to_vec()),
             extensions: vec![],
         }
-    }
-}
-
-/// RFC 9149: ServerTicketRequestHint extension payload.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ServerTicketRequestHint {
-    pub(crate) expected_count: u8,
-}
-
-impl Codec<'_> for ServerTicketRequestHint {
-    fn encode(&self, bytes: &mut Vec<u8>) {
-        self.expected_count.encode(bytes);
-    }
-
-    fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
-        Ok(Self {
-            expected_count: u8::read(r)?,
-        })
     }
 }

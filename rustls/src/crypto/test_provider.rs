@@ -4,10 +4,13 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use std::borrow::Cow;
 
+use graviola::hashing::sha2::Sha256Context;
+use graviola::hashing::{Hash as _, HashContext as _};
+
 use crate::crypto::cipher::{
-    AeadKey, EncodedMessage, EncryptBuffer, InboundOpaque, Iv, KeyBlockShape, MessageDecrypter,
-    MessageEncrypter, OutboundPlain, Tls12AeadAlgorithm, Tls13AeadAlgorithm,
-    UnsupportedOperationError,
+    AeadKey, InboundOpaque, Iv, KeyBlockShape, OutboundPlain, Record, RecordDecrypter,
+    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
+    encode_record_header,
 };
 use crate::crypto::kx::{
     KeyExchangeAlgorithm, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup,
@@ -16,7 +19,7 @@ use crate::crypto::{
     self, CipherSuite, CipherSuiteCommon, GetRandomFailed, HashAlgorithm, SignatureScheme,
     TicketProducer, WebPkiSupportedAlgorithms, hash, hmac, tls12, tls13,
 };
-use crate::enums::{ContentType, ProtocolVersion};
+use crate::enums::ContentType;
 use crate::error::PeerMisbehaved;
 use crate::pki_types::{
     AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm,
@@ -72,25 +75,38 @@ impl crypto::TicketerFactory for Provider {
 pub(crate) const TLS13_TEST_SUITE: &Tls13CipherSuite = &Tls13CipherSuite {
     common: CipherSuiteCommon {
         suite: CipherSuite(0xff13),
-        hash_provider: FAKE_HASH,
+        hash_provider: SHA256,
         confidentiality_limit: u64::MAX,
     },
     protocol_version: crate::version::TLS13_VERSION,
-    hkdf_provider: &tls13::HkdfUsingHmac(FAKE_HMAC),
+    hkdf_provider: &tls13::HkdfUsingHmac(HMAC_SHA256),
     aead_alg: &Aead,
     quic: None,
 };
 
-const TLS_TEST_SUITE: &Tls12CipherSuite = &Tls12CipherSuite {
+/// Differs from `TLS13_TEST_SUITE` only in its code point: same hash, same everything else.
+pub(crate) const TLS13_TEST_SUITE_ALT: &Tls13CipherSuite = &Tls13CipherSuite {
+    common: CipherSuiteCommon {
+        suite: CipherSuite(0xff14),
+        hash_provider: SHA256,
+        confidentiality_limit: u64::MAX,
+    },
+    protocol_version: crate::version::TLS13_VERSION,
+    hkdf_provider: &tls13::HkdfUsingHmac(HMAC_SHA256),
+    aead_alg: &Aead,
+    quic: None,
+};
+
+pub(crate) const TLS_TEST_SUITE: &Tls12CipherSuite = &Tls12CipherSuite {
     common: CipherSuiteCommon {
         suite: CipherSuite(0xff12),
-        hash_provider: FAKE_HASH,
+        hash_provider: SHA256,
         confidentiality_limit: u64::MAX,
     },
     protocol_version: crate::version::TLS12_VERSION,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: &[SIGNATURE_SCHEME],
-    prf_provider: &tls12::PrfUsingHmac(FAKE_HMAC),
+    prf_provider: &tls12::PrfUsingHmac(HMAC_SHA256),
     aead_alg: &Aead,
     #[cfg(feature = "legacy-tls12")]
     cbc_mac_alg: None,
@@ -113,166 +129,78 @@ impl TicketProducer for Ticketer {
     }
 }
 
-#[cfg(all(not(doc), any(target_arch = "aarch64", target_arch = "x86_64")))]
-pub(crate) use hash_impl::SHA256;
-pub(crate) use hash_impl::{FAKE_HASH, FAKE_HMAC};
+pub(crate) const SHA256: &'static dyn hash::Hash = &graviola::hashing::Sha256;
 
-#[cfg(all(not(doc), any(target_arch = "aarch64", target_arch = "x86_64")))]
-mod hash_impl {
-    use graviola::hashing::sha2::Sha256Context;
-    use graviola::hashing::{Hash as _, HashContext as _};
-
-    use super::*;
-
-    pub(crate) const FAKE_HASH: &dyn hash::Hash = SHA256;
-    pub(crate) const SHA256: &'static dyn hash::Hash = &graviola::hashing::Sha256;
-
-    impl hash::Hash for graviola::hashing::Sha256 {
-        fn start(&self) -> Box<dyn hash::Context> {
-            Box::new(Sha256Context::new())
-        }
-
-        fn hash(&self, data: &[u8]) -> hash::Output {
-            let mut cx = Self::new();
-            cx.update(data);
-            hash::Output::new(cx.finish().as_ref())
-        }
-
-        fn output_len(&self) -> usize {
-            Sha256Context::OUTPUT_SZ
-        }
-
-        fn algorithm(&self) -> HashAlgorithm {
-            HashAlgorithm::SHA256
-        }
+impl hash::Hash for graviola::hashing::Sha256 {
+    fn start(&self) -> Box<dyn hash::Context> {
+        Box::new(Sha256Context::new())
     }
 
-    impl hash::Context for Sha256Context {
-        fn fork_finish(&self) -> hash::Output {
-            hash::Output::new(self.clone().finish().as_ref())
-        }
-
-        fn fork(&self) -> Box<dyn hash::Context> {
-            Box::new(self.clone())
-        }
-
-        fn finish(self: Box<Self>) -> hash::Output {
-            hash::Output::new((*self).finish().as_ref())
-        }
-
-        fn update(&mut self, data: &[u8]) {
-            self.update(data);
-        }
+    fn hash(&self, data: &[u8]) -> hash::Output {
+        let mut cx = Self::new();
+        cx.update(data);
+        hash::Output::new(cx.finish().as_ref())
     }
 
-    pub(crate) const FAKE_HMAC: &dyn hmac::Hmac = &Sha256Hmac;
-
-    pub(super) struct Sha256Hmac;
-
-    impl hmac::Hmac for Sha256Hmac {
-        fn with_key(&self, key: &[u8]) -> Box<dyn hmac::Key> {
-            Box::new(Sha256HmacKey(graviola::hashing::hmac::Hmac::<
-                graviola::hashing::Sha256,
-            >::new(key)))
-        }
-
-        fn hash_output_len(&self) -> usize {
-            Sha256Context::OUTPUT_SZ
-        }
+    fn output_len(&self) -> usize {
+        Sha256Context::OUTPUT_SZ
     }
 
-    struct Sha256HmacKey(graviola::hashing::hmac::Hmac<graviola::hashing::Sha256>);
-
-    impl hmac::Key for Sha256HmacKey {
-        fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> hmac::Tag {
-            let mut ctx = self.0.clone();
-            ctx.update(first);
-            for m in middle {
-                ctx.update(m);
-            }
-            ctx.update(last);
-            hmac::Tag::new(ctx.finish().as_ref())
-        }
-
-        fn tag_len(&self) -> usize {
-            Sha256Context::OUTPUT_SZ
-        }
+    fn algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::SHA256
     }
 }
 
-#[cfg(any(doc, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-mod hash_impl {
-    use super::*;
-
-    pub(crate) const FAKE_HASH: &dyn hash::Hash = &Hash;
-
-    pub(super) struct Hash;
-
-    impl hash::Hash for Hash {
-        fn start(&self) -> Box<dyn hash::Context> {
-            Box::new(HashContext)
-        }
-
-        fn hash(&self, _data: &[u8]) -> hash::Output {
-            hash::Output::new(HASH_OUTPUT)
-        }
-
-        fn algorithm(&self) -> HashAlgorithm {
-            HashAlgorithm::from(0xff)
-        }
-
-        fn output_len(&self) -> usize {
-            32
-        }
+impl hash::Context for Sha256Context {
+    fn fork_finish(&self) -> hash::Output {
+        hash::Output::new(self.clone().finish().as_ref())
     }
 
-    struct HashContext;
-
-    impl hash::Context for HashContext {
-        fn fork_finish(&self) -> hash::Output {
-            self.fork().finish()
-        }
-
-        fn fork(&self) -> Box<dyn hash::Context> {
-            Box::new(Self)
-        }
-
-        fn finish(self: Box<Self>) -> hash::Output {
-            hash::Output::new(HASH_OUTPUT)
-        }
-
-        fn update(&mut self, _data: &[u8]) {}
+    fn fork(&self) -> Box<dyn hash::Context> {
+        Box::new(self.clone())
     }
 
-    const HASH_OUTPUT: &[u8] = b"HashHashHashHashHashHashHashHash";
-
-    pub(crate) const FAKE_HMAC: &dyn hmac::Hmac = &Hmac;
-
-    pub(super) struct Hmac;
-
-    impl hmac::Hmac for Hmac {
-        fn with_key(&self, _key: &[u8]) -> Box<dyn hmac::Key> {
-            Box::new(HmacKey)
-        }
-
-        fn hash_output_len(&self) -> usize {
-            HASH_OUTPUT.len()
-        }
+    fn finish(self: Box<Self>) -> hash::Output {
+        hash::Output::new((*self).finish().as_ref())
     }
 
-    struct HmacKey;
+    fn update(&mut self, data: &[u8]) {
+        self.update(data);
+    }
+}
 
-    impl hmac::Key for HmacKey {
-        fn sign_concat(&self, _first: &[u8], _middle: &[&[u8]], _last: &[u8]) -> hmac::Tag {
-            hmac::Tag::new(HMAC_OUTPUT)
-        }
+pub(crate) const HMAC_SHA256: &dyn hmac::Hmac = &Sha256Hmac;
 
-        fn tag_len(&self) -> usize {
-            HMAC_OUTPUT.len()
-        }
+pub(super) struct Sha256Hmac;
+
+impl hmac::Hmac for Sha256Hmac {
+    fn with_key(&self, key: &[u8]) -> Box<dyn hmac::Key> {
+        Box::new(Sha256HmacKey(graviola::hashing::hmac::Hmac::<
+            graviola::hashing::Sha256,
+        >::new(key)))
     }
 
-    const HMAC_OUTPUT: &[u8] = b"HmacHmacHmacHmacHmacHmacHmacHmac";
+    fn hash_output_len(&self) -> usize {
+        Sha256Context::OUTPUT_SZ
+    }
+}
+
+struct Sha256HmacKey(graviola::hashing::hmac::Hmac<graviola::hashing::Sha256>);
+
+impl hmac::Key for Sha256HmacKey {
+    fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> hmac::Tag {
+        let mut ctx = self.0.clone();
+        ctx.update(first);
+        for m in middle {
+            ctx.update(m);
+        }
+        ctx.update(last);
+        hmac::Tag::new(ctx.finish().as_ref())
+    }
+
+    fn tag_len(&self) -> usize {
+        Sha256Context::OUTPUT_SZ
+    }
 }
 
 struct ActiveKeyExchange(NamedGroup);
@@ -294,7 +222,8 @@ impl crypto::kx::ActiveKeyExchange for ActiveKeyExchange {
     }
 }
 
-const KEY_EXCHANGE_GROUP: &dyn SupportedKxGroup = &FakeKeyExchangeGroup(NamedGroup(0xfe00));
+pub(crate) const KEY_EXCHANGE_GROUP: &dyn SupportedKxGroup =
+    &FakeKeyExchangeGroup(NamedGroup(0xfe00));
 
 #[derive(Debug)]
 pub(crate) struct FakeKeyExchangeGroup(pub(crate) NamedGroup);
@@ -317,11 +246,11 @@ const KX_SHARED_SECRET: &[u8] = b"KxSharedSecretKxSharedSecret";
 struct Aead;
 
 impl Tls13AeadAlgorithm for Aead {
-    fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn RecordEncrypter> {
         Box::new(Tls13Cipher)
     }
 
-    fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn RecordDecrypter> {
         Box::new(Tls13Cipher)
     }
 
@@ -339,11 +268,11 @@ impl Tls13AeadAlgorithm for Aead {
 }
 
 impl Tls12AeadAlgorithm for Aead {
-    fn encrypter(&self, _key: AeadKey, _iv: &[u8], _: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, _key: AeadKey, _iv: &[u8], _: &[u8]) -> Box<dyn RecordEncrypter> {
         Box::new(Tls12Cipher)
     }
 
-    fn decrypter(&self, _key: AeadKey, _iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, _key: AeadKey, _iv: &[u8]) -> Box<dyn RecordDecrypter> {
         Box::new(Tls12Cipher)
     }
 
@@ -368,35 +297,37 @@ impl Tls12AeadAlgorithm for Aead {
 
 pub(crate) struct Tls13Cipher;
 
-impl MessageEncrypter for Tls13Cipher {
-    fn encrypt<'a>(
+impl RecordEncrypter for Tls13Cipher {
+    fn encrypt(
         &mut self,
-        m: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(m.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        out.extend_from_slice(&encode_record_header(
+            ContentType::ApplicationData,
+            record.version,
+            total_len as u16,
+        ));
 
-        payload.extend_from_chunks(&m.payload);
-        payload.extend_from_slice(&m.typ.to_array());
+        let mut mask = AEAD_MASK.iter().cycle();
 
-        for (p, mask) in payload
-            .as_mut()
-            .iter_mut()
-            .zip(AEAD_MASK.iter().cycle())
+        let typ = record.typ.to_array();
+        for ch in record
+            .payload
+            .chunks()
+            .chain([&typ[..]])
         {
-            *p ^= *mask;
+            for (p, mask) in ch.iter().zip(mask.by_ref()) {
+                out.push(*p ^ *mask);
+            }
         }
 
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.extend_from_slice(AEAD_TAG);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(AEAD_TAG);
 
-        Ok(EncodedMessage {
-            typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
-            payload: payload.into_written(),
-        })
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -404,13 +335,13 @@ impl MessageEncrypter for Tls13Cipher {
     }
 }
 
-impl MessageDecrypter for Tls13Cipher {
+impl RecordDecrypter for Tls13Cipher {
     fn decrypt<'a>(
         &mut self,
-        mut m: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &mut m.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
 
         let mut expected_tag = vec![];
         expected_tag.extend_from_slice(&seq.to_be_bytes());
@@ -432,39 +363,38 @@ impl MessageDecrypter for Tls13Cipher {
             *p ^= *mask;
         }
 
-        m.into_tls13_unpadded_message()
+        record.into_tls13_unpadded_record()
     }
 }
 
 struct Tls12Cipher;
 
-impl MessageEncrypter for Tls12Cipher {
-    fn encrypt<'a>(
+impl RecordEncrypter for Tls12Cipher {
+    fn encrypt(
         &mut self,
-        m: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(m.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
-        payload.extend_from_chunks(&m.payload);
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        out.extend_from_slice(&encode_record_header(
+            record.typ,
+            record.version,
+            total_len as u16,
+        ));
 
-        for (p, mask) in payload
-            .as_mut()
-            .iter_mut()
-            .zip(AEAD_MASK.iter().cycle())
-        {
-            *p ^= *mask;
+        let mut mask = AEAD_MASK.iter().cycle();
+
+        for ch in record.payload.chunks() {
+            for (p, mask) in ch.iter().zip(mask.by_ref()) {
+                out.push(*p ^ *mask);
+            }
         }
 
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.extend_from_slice(AEAD_TAG);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(AEAD_TAG);
 
-        Ok(EncodedMessage {
-            typ: m.typ,
-            version: m.version,
-            payload: payload.into_written(),
-        })
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -472,13 +402,13 @@ impl MessageEncrypter for Tls12Cipher {
     }
 }
 
-impl MessageDecrypter for Tls12Cipher {
+impl RecordDecrypter for Tls12Cipher {
     fn decrypt<'a>(
         &mut self,
-        mut m: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &mut m.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
 
         let mut expected_tag = vec![];
         expected_tag.extend_from_slice(&seq.to_be_bytes());
@@ -500,7 +430,7 @@ impl MessageDecrypter for Tls12Cipher {
             *p ^= *mask;
         }
 
-        Ok(m.into_plain_message())
+        Ok(record.into_plain_record())
     }
 }
 

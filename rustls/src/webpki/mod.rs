@@ -60,6 +60,7 @@ fn pki_error(error: webpki::Error) -> Error {
         }
         InvalidCertValidity => CertificateError::Expired.into(),
         UnknownIssuer => CertificateError::UnknownIssuer.into(),
+        IssuerNotCertSigner => CertificateError::IssuerKeyUsageMissingCertSign.into(),
         CertNotValidForName(InvalidNameContext {
             expected,
             presented,
@@ -68,14 +69,18 @@ fn pki_error(error: webpki::Error) -> Error {
             presented,
         }
         .into(),
-        CertRevoked => CertificateError::Revoked.into(),
+        CertRevoked | CertDistrusted => CertificateError::Revoked.into(),
         UnknownRevocationStatus => CertificateError::UnknownRevocationStatus.into(),
         CrlExpired { time, next_update } => {
             CertificateError::ExpiredRevocationListContext { time, next_update }.into()
         }
+        CrlNotValidYet { time, this_update } => {
+            CertificateError::NotValidYetRevocationListContext { time, this_update }.into()
+        }
         IssuerNotCrlSigner => CertRevocationListError::IssuerInvalidForCrl.into(),
 
         InvalidSignatureForPublicKey => CertificateError::BadSignature.into(),
+        KeyUsageMissingDigitalSignature => CertificateError::KeyUsageMissingDigitalSignature.into(),
         UnsupportedSignatureAlgorithm(cx) => CertificateError::UnsupportedSignatureAlgorithm {
             signature_algorithm_id: cx.signature_algorithm_id,
             supported_algorithms: cx.supported_algorithms,
@@ -136,7 +141,7 @@ fn crl_error(e: webpki::Error) -> CertRevocationListError {
                 public_key_algorithm_id: cx.public_key_algorithm_id,
             }
         }
-        InvalidCrlNumber => CertRevocationListError::InvalidCrlNumber,
+        InvalidCrlNumber | MissingCrlNumber => CertRevocationListError::InvalidCrlNumber,
         InvalidSerialNumber => CertRevocationListError::InvalidRevokedCertSerialNumber,
         IssuerNotCrlSigner => CertRevocationListError::IssuerInvalidForCrl,
         MalformedExtensions | BadDer | BadDerTime => CertRevocationListError::ParseError,
@@ -162,8 +167,96 @@ fn parse_crls(
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use core::time::Duration;
+
+    use pki_types::UnixTime;
 
     use super::*;
+
+    #[test]
+    fn pki_errors() {
+        assert_eq!(
+            pki_error(webpki::Error::CertDistrusted),
+            Error::InvalidCertificate(CertificateError::Revoked),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::IssuerNotCertSigner),
+            Error::InvalidCertificate(CertificateError::IssuerKeyUsageMissingCertSign),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::KeyUsageMissingDigitalSignature),
+            Error::InvalidCertificate(CertificateError::KeyUsageMissingDigitalSignature),
+        );
+
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(2_000));
+        let boundary = UnixTime::since_unix_epoch(Duration::from_secs(1_000));
+        assert_eq!(
+            pki_error(webpki::Error::CertNotValidYet {
+                time: boundary,
+                not_before: time,
+            }),
+            Error::InvalidCertificate(CertificateError::NotValidYetContext {
+                time: boundary,
+                not_before: time,
+            }),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::CertExpired {
+                time,
+                not_after: boundary,
+            }),
+            Error::InvalidCertificate(CertificateError::ExpiredContext {
+                time,
+                not_after: boundary,
+            }),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::CrlExpired {
+                time,
+                next_update: boundary,
+            }),
+            Error::InvalidCertificate(CertificateError::ExpiredRevocationListContext {
+                time,
+                next_update: boundary,
+            }),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::CrlNotValidYet {
+                time: boundary,
+                this_update: time,
+            }),
+            Error::InvalidCertificate(CertificateError::NotValidYetRevocationListContext {
+                time: boundary,
+                this_update: time,
+            }),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::InvalidCertValidity),
+            Error::InvalidCertificate(CertificateError::Expired),
+        );
+        assert_eq!(
+            pki_error(webpki::Error::UnsupportedSignatureAlgorithm(
+                webpki::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: vec![1, 2],
+                    supported_algorithms: vec![],
+                }
+            )),
+            Error::InvalidCertificate(CertificateError::UnsupportedSignatureAlgorithm {
+                signature_algorithm_id: vec![1, 2],
+                supported_algorithms: vec![],
+            }),
+        );
+
+        let Error::InvalidCertificate(CertificateError::Other(other)) =
+            pki_error(webpki::Error::NameConstraintViolation)
+        else {
+            panic!("unmapped webpki errors should become CertificateError::Other");
+        };
+        assert_eq!(
+            core::error::Error::source(&other).and_then(|e| e.downcast_ref::<webpki::Error>()),
+            Some(&webpki::Error::NameConstraintViolation),
+        );
+    }
 
     #[test]
     fn pki_crl_errors() {
@@ -245,6 +338,7 @@ mod tests {
                 },
             ),
             (webpki::Error::InvalidCrlNumber, InvalidCrlNumber),
+            (webpki::Error::MissingCrlNumber, InvalidCrlNumber),
             (
                 webpki::Error::InvalidSerialNumber,
                 InvalidRevokedCertSerialNumber,

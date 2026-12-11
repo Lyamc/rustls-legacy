@@ -2,12 +2,12 @@
 //! CRL information can be retrieved per-client connection to use for revocation checking of
 //! client certificates.
 //!
-//! For a more complete server demonstration, see `tlsserver-mio.rs`.
+//! For a more complete server demonstration, see `tls-server-mio.rs`.
 
 use core::ops::Add;
 use core::time::Duration;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write, stderr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, thread};
@@ -19,14 +19,16 @@ use rustls::pki_types::{CertificateRevocationListDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ServerConfig, ServerHandshake, WebPkiClientVerifier};
 use rustls::{RootCertStore, VecInput};
 use rustls_aws_lc_rs::DEFAULT_PROVIDER;
-use rustls_util::KeyLogFile;
+use tracing::Level;
 
 fn main() {
     let args = Args::parse();
 
     if args.verbose {
-        env_logger::Builder::new()
-            .parse_filters("trace")
+        tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_writer(stderr)
+            .with_ansi(stderr().is_terminal())
             .init();
     }
 
@@ -85,8 +87,13 @@ fn main() {
             handshake = match handshake {
                 // Read TLS packets until we've completed the handshake.
                 ServerHandshake::NeedsInput(receive) => {
-                    input.read(&mut stream).unwrap();
                     match receive.process(&mut input, &mut output) {
+                        Ok(next @ ServerHandshake::NeedsInput(_)) => {
+                            stream.write_all(&output).unwrap();
+                            output.clear();
+                            input.read(&mut stream).unwrap();
+                            next
+                        }
                         Ok(next) => next,
                         Err(error) => panic!("error completing handshake: {error}"),
                     }
@@ -101,14 +108,17 @@ fn main() {
                         .expect("error choosing configuration for connection")
                 }
 
+                ServerHandshake::VerifyClientIdentity(verify) => verify
+                    .with_config(&mut output)
+                    .expect("error verifying client certificate for connection"),
+
                 ServerHandshake::Complete(connection) => break connection,
 
                 other => panic!("unexpected ServerHandshake state {other:?}"),
             };
 
-            stream
-                .write_all(&output.concat())
-                .unwrap();
+            stream.write_all(&output).unwrap();
+            output.clear();
         };
     }
 }
@@ -216,6 +226,7 @@ impl TestPki {
         // Build a server config using the fresh verifier. If necessary, this could be customized
         // based on the ClientHello (e.g. selecting a different certificate, or customizing
         // supported algorithms/protocol versions).
+        #[cfg_attr(not(debug_assertions), expect(unused_mut))]
         let mut server_config = ServerConfig::builder(self.provider.clone())
             .with_client_cert_verifier(verifier)
             .with_single_cert(
@@ -231,8 +242,11 @@ impl TestPki {
             )
             .unwrap();
 
-        // Allow using SSLKEYLOGFILE.
-        server_config.key_log = Arc::new(KeyLogFile::new());
+        // Allow using SSLKEYLOGFILE in debug builds.
+        #[cfg(debug_assertions)]
+        {
+            server_config.key_log = Arc::new(rustls_util::KeyLogFile::new());
+        }
 
         Arc::new(server_config)
     }

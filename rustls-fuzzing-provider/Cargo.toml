@@ -4,11 +4,16 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[features]
+# FORK: expose legacy TLS 1.2 fields for fuzzing builds.
+legacy-tls12 = ["rustls/legacy-tls12"]
+
 [dependencies]
-rustls = { path = "../rustls", default-features = false, features = ["log", "webpki"] }
+rustls = { path = "../rustls", default-features = false, features = ["tracing", "webpki"] }
 
 [dev-dependencies]
-env_logger = { workspace = true }
+rustls = { path = "../rustls", default-features = false, features = ["std"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

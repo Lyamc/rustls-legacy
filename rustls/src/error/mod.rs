@@ -3,16 +3,14 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ops::Deref;
-use core::{fmt, mem};
+use core::fmt;
+#[cfg(feature = "std")]
 use std::time::SystemTimeError;
 
 use pki_types::{AlgorithmIdentifier, EchConfigListBytes, ServerName, UnixTime};
 #[cfg(feature = "webpki")]
 use webpki::ExtendedKeyUsage;
 
-use crate::common_state::maybe_send_fatal_alert;
-use crate::conn::SendPath;
 use crate::crypto::kx::KeyExchangeAlgorithm;
 use crate::crypto::{CipherSuite, GetRandomFailed, InconsistentKeys};
 use crate::enums::{ContentType, HandshakeType};
@@ -59,8 +57,12 @@ pub enum Error {
     /// We couldn't decrypt a message.  This is invariably fatal.
     DecryptError,
 
-    /// We couldn't encrypt a message because it was larger than the allowed message size.
-    /// This should never happen if the application is using valid record sizes.
+    /// We couldn't encrypt a message.
+    ///
+    /// This happens if the message was larger than the allowed message size (which should never
+    /// happen if the application is using valid record sizes), or if the traffic keys have been
+    /// used for as many records as the cipher suite's
+    /// [`confidentiality_limit`][crate::crypto::CipherSuiteCommon::confidentiality_limit] allows.
     EncryptError,
 
     /// The peer doesn't support a protocol version/feature we require.
@@ -171,10 +173,13 @@ impl TryFrom<&Error> for AlertDescription {
             Error::InvalidCertificate(e) => Self::from(e),
             Error::InvalidMessage(e) => Self::from(*e),
             Error::NoApplicationProtocol => Self::NoApplicationProtocol,
+            Error::NoSuitableCertificate => Self::HandshakeFailure,
             Error::PeerMisbehaved(e) => Self::from(*e),
             Error::PeerIncompatible(e) => Self::from(*e),
             Error::PeerSentOversizedRecord => Self::RecordOverflow,
             Error::RejectedEch(_) => Self::EncryptedClientHelloRequired,
+            Error::General(_) => Self::GeneralError,
+            Error::Other(_) => Self::InternalError,
 
             _ => return Err(()),
         })
@@ -317,6 +322,7 @@ impl From<InconsistentKeys> for Error {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<SystemTimeError> for Error {
     #[inline]
     fn from(_: SystemTimeError) -> Self {
@@ -383,6 +389,9 @@ pub enum CertificateError {
     /// The certificate chain is not issued by a known root certificate.
     UnknownIssuer,
 
+    /// The certificate's issuer lacks the `keyCertSign` keyUsage.
+    IssuerKeyUsageMissingCertSign,
+
     /// The certificate's revocation status could not be determined.
     UnknownRevocationStatus,
 
@@ -400,9 +409,26 @@ pub enum CertificateError {
         next_update: UnixTime,
     },
 
+    /// The certificate's revocation status could not be determined, because the CRL is not yet valid.
+    NotValidYetRevocationList,
+
+    /// The certificate's revocation status could not be determined, because the CRL is not yet valid.
+    ///
+    /// This variant is semantically the same as `NotValidYetRevocationList`, but includes
+    /// extra data to improve error reports.
+    NotValidYetRevocationListContext {
+        /// The validation time.
+        time: UnixTime,
+        /// The `thisUpdate` time of the CRL.
+        this_update: UnixTime,
+    },
+
     /// A certificate is not correctly signed by the key of its alleged
     /// issuer.
     BadSignature,
+
+    /// A certificate asked to verify a signature lacks the `digitalSignature` keyUsage.
+    KeyUsageMissingDigitalSignature,
 
     /// A signature inside a certificate or on a handshake was made with an unsupported algorithm.
     UnsupportedSignatureAlgorithm {
@@ -511,7 +537,9 @@ impl PartialEq<Self> for CertificateError {
             (Revoked, Revoked) => true,
             (UnhandledCriticalExtension, UnhandledCriticalExtension) => true,
             (UnknownIssuer, UnknownIssuer) => true,
+            (IssuerKeyUsageMissingCertSign, IssuerKeyUsageMissingCertSign) => true,
             (BadSignature, BadSignature) => true,
+            (KeyUsageMissingDigitalSignature, KeyUsageMissingDigitalSignature) => true,
             (
                 UnsupportedSignatureAlgorithm {
                     signature_algorithm_id: left_signature_algorithm_id,
@@ -574,6 +602,17 @@ impl PartialEq<Self> for CertificateError {
                     next_update: right_next_update,
                 },
             ) => (left_time, left_next_update) == (right_time, right_next_update),
+            (NotValidYetRevocationList, NotValidYetRevocationList) => true,
+            (
+                NotValidYetRevocationListContext {
+                    time: left_time,
+                    this_update: left_this_update,
+                },
+                NotValidYetRevocationListContext {
+                    time: right_time,
+                    this_update: right_this_update,
+                },
+            ) => (left_time, left_this_update) == (right_time, right_this_update),
             _ => false,
         }
     }
@@ -586,11 +625,9 @@ impl From<&CertificateError> for AlertDescription {
     fn from(e: &CertificateError) -> Self {
         use CertificateError::*;
         match e {
-            BadEncoding
-            | UnhandledCriticalExtension
-            | NotValidForName
-            | NotValidForNameContext { .. } => Self::BadCertificate,
-            // RFC 5246/RFC 8446
+            BadEncoding | UnhandledCriticalExtension | NotValidForName => Self::BadCertificate,
+            NotValidForNameContext { .. } => Self::BadCertificate,
+            // RFC 5246/RFC 9846
             // certificate_expired
             //  A certificate has expired or **is not currently valid**.
             Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. } => {
@@ -600,16 +637,21 @@ impl From<&CertificateError> for AlertDescription {
             // OpenSSL, BoringSSL and AWS-LC all generate an Unknown CA alert for
             // the case where revocation status can not be determined, so we do the same here.
             UnknownIssuer
+            | IssuerKeyUsageMissingCertSign
             | UnknownRevocationStatus
             | ExpiredRevocationList
-            | ExpiredRevocationListContext { .. } => Self::UnknownCa,
+            | ExpiredRevocationListContext { .. }
+            | NotValidYetRevocationList
+            | NotValidYetRevocationListContext { .. } => Self::UnknownCa,
             InvalidOcspResponse => Self::BadCertificateStatusResponse,
             BadSignature
             | UnsupportedSignatureAlgorithm { .. }
             | UnsupportedSignatureAlgorithmForPublicKey { .. } => Self::DecryptError,
-            InvalidPurpose | InvalidPurposeContext { .. } => Self::UnsupportedCertificate,
+            InvalidPurpose | InvalidPurposeContext { .. } | KeyUsageMissingDigitalSignature => {
+                Self::UnsupportedCertificate
+            }
             ApplicationVerificationFailure => Self::AccessDenied,
-            // RFC 5246/RFC 8446
+            // RFC 5246/RFC 9846
             // certificate_unknown
             //  Some other (unspecified) issue arose in processing the
             //  certificate, rendering it unacceptable.
@@ -621,6 +663,7 @@ impl From<&CertificateError> for AlertDescription {
 impl fmt::Display for CertificateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "std")]
             Self::NotValidForNameContext {
                 expected,
                 presented,
@@ -690,14 +733,30 @@ impl fmt::Display for CertificateError {
                     .saturating_sub(next_update.as_secs())
             ),
 
+            Self::NotValidYetRevocationListContext { time, this_update } => write!(
+                f,
+                "certificate revocation list not valid yet: \
+                 verification time {} (UNIX), \
+                 but CRL is not valid before {} \
+                 ({} seconds in future)",
+                time.as_secs(),
+                this_update.as_secs(),
+                this_update
+                    .as_secs()
+                    .saturating_sub(time.as_secs())
+            ),
+
             Self::InvalidPurposeContext {
                 required,
                 presented,
             } => {
                 write!(
                     f,
-                    "certificate does not allow extended key usage for {required}, allows "
+                    "certificate does not allow extended key usage for {required}; it allows "
                 )?;
+                if presented.is_empty() {
+                    write!(f, "nothing")?;
+                }
                 for (i, eku) in presented.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
@@ -890,40 +949,46 @@ enum_builder! {
 
         /// The server is unable to obtain certificate sent as an URL by the client.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc6066>
+        /// <https://www.rfc-editor.org/info/rfc6066>
         CertificateUnobtainable => 0x6f,
 
         /// The server does not recognize SNI sent by the client.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc6066>
+        /// <https://www.rfc-editor.org/info/rfc6066>
         UnrecognizedName => 0x70,
 
-        /// <https://datatracker.ietf.org/doc/html/rfc6066>
+        /// <https://www.rfc-editor.org/info/rfc6066>
         BadCertificateStatusResponse => 0x71,
 
         /// Reserved. Used in TLS versions prior to 1.3.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc6066>
+        /// <https://www.rfc-editor.org/info/rfc6066>
         BadCertificateHashValue => 0x72,
 
         /// The server does not recognize PSK identity.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc4279>
+        /// <https://www.rfc-editor.org/info/rfc4279>
         UnknownPskIdentity => 0x73,
 
         /// A client certificate is desired but none was provided by the client.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc9846#section-6.2-4.48.1>
+        /// <https://www.rfc-editor.org/info/rfc9846#section-6.2-4.48.1>
         CertificateRequired => 0x74,
+
+        /// An error condition in cases when either no more specific error is available
+        /// or the sender wishes to conceal the specific error code.
+        ///
+        /// <https://www.rfc-editor.org/info/rfc9846#section-6.2-4.49>
+        GeneralError => 0x75,
 
         /// A client ALPN extension advertises only protocols that the server does not support.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc9846#section-6.2-4.52.1>
+        /// <https://www.rfc-editor.org/info/rfc9846#section-6.2-4.52.1>
         NoApplicationProtocol => 0x78,
 
         /// Use of Encrypted Client Hello is required.
         ///
-        /// <https://datatracker.ietf.org/doc/html/rfc9849#section-11.2>
+        /// <https://www.rfc-editor.org/info/rfc9849#section-11.2>
         EncryptedClientHelloRequired => 0x79,
     }
 }
@@ -964,6 +1029,7 @@ impl fmt::Display for AlertDescription {
             AlertDescriptionName::UnsupportedExtension => {
                 write!(f, "rejected an unsolicited extension")
             }
+            AlertDescriptionName::GeneralError => write!(f, "experienced a general error"),
 
             // these are deprecated by TLS1.3 and should be very rare (but possible
             // with TLS1.2 or earlier peers)
@@ -1054,7 +1120,7 @@ impl fmt::Display for AlertDescription {
             ),
 
             // ECH requirement by clients, see
-            // <https://datatracker.ietf.org/doc/html/rfc9849#name-update-of-the-tls-alert-reg>
+            // <https://www.rfc-editor.org/info/rfc9849#name-update-of-the-tls-alert-reg>
             AlertDescriptionName::EncryptedClientHelloRequired => {
                 write!(f, "required use of encrypted client hello")
             }
@@ -1068,6 +1134,8 @@ impl fmt::Display for AlertDescription {
 pub enum InvalidMessage {
     /// A certificate payload exceeded rustls's 64KB limit
     CertificatePayloadTooLarge,
+    /// A received HRR Cookie exceeded rustls's 1KB limit
+    HelloRetryRequestCookieTooLarge,
     /// An advertised message was larger then expected.
     HandshakePayloadTooLarge,
     /// The peer sent us a syntactically incorrect ChangeCipherSpec payload.
@@ -1090,6 +1158,8 @@ pub enum InvalidMessage {
     MessageTooLarge,
     /// Message is shorter than the expected length
     MessageTooShort,
+    /// A peer sent a recognized extension type in a message where it is not permitted
+    MisplacedExtension(u16),
     /// Missing data for the named handshake payload value
     MissingData(&'static str),
     /// A peer did not advertise its supported key exchange groups.
@@ -1122,6 +1192,13 @@ pub enum InvalidMessage {
     UnknownHelloRetryRequestExtension,
     /// The peer sent a TLS1.3 Certificate with an unknown extension
     UnknownCertificateExtension,
+    /// A peer sent an empty TLS1.3 `certificate_authorities` extension
+    IllegalEmptyCertificateAuthoritiesExtension,
+    /// A client sent a `client_certificate_type` or `server_certificate_type` extension
+    /// containing only X.509, which [RFC 7250 section 4.1] requires it to omit.
+    ///
+    /// [RFC 7250 section 4.1]: https://www.rfc-editor.org/info/rfc7250#section-4.1
+    IllegalX509OnlyCertificateTypesExtension,
 }
 
 impl From<InvalidMessage> for AlertDescription {
@@ -1129,6 +1206,9 @@ impl From<InvalidMessage> for AlertDescription {
         match e {
             InvalidMessage::PreSharedKeyIsNotFinalExtension => Self::IllegalParameter,
             InvalidMessage::DuplicateExtension(_) => Self::IllegalParameter,
+            InvalidMessage::MisplacedExtension(_) => Self::IllegalParameter,
+            InvalidMessage::UnsupportedCompression => Self::IllegalParameter,
+            InvalidMessage::IllegalX509OnlyCertificateTypesExtension => Self::IllegalParameter,
             InvalidMessage::UnknownHelloRetryRequestExtension => Self::UnsupportedExtension,
             InvalidMessage::CertificatePayloadTooLarge => Self::BadCertificate,
             _ => Self::DecodeError,
@@ -1152,6 +1232,7 @@ impl From<InvalidMessage> for AlertDescription {
 pub enum PeerMisbehaved {
     AttemptedDowngradeToTls12WhenTls13IsSupported,
     BadCertChainExtensions,
+    CipherSuiteDifferedOnRetry,
     DisallowedEncryptedExtension,
     DuplicateClientHelloExtensions,
     DuplicateEncryptedExtensions,
@@ -1159,9 +1240,11 @@ pub enum PeerMisbehaved {
     DuplicateNewSessionTicketExtensions,
     DuplicateServerHelloExtensions,
     DuplicateServerNameTypes,
+    EarlyDataAcceptedWithVariedApplicationProtocol,
     EarlyDataAttemptedInSecondClientHello,
     EarlyDataExtensionWithoutResumption,
     EarlyDataOfferedWithVariedCipherSuite,
+    EchAcceptanceVariedAfterRetry,
     EmptyFragment,
     HandshakeHashVariedAfterRetry,
     /// Received an alert with an undefined level and the given [`AlertDescription`]
@@ -1172,6 +1255,7 @@ pub enum PeerMisbehaved {
     IllegalHelloRetryRequestWithUnofferedCipherSuite,
     IllegalHelloRetryRequestWithUnofferedNamedGroup,
     IllegalHelloRetryRequestWithUnsupportedVersion,
+    IllegalHelloRetryRequestWithWrongLegacyVersion,
     IllegalHelloRetryRequestWithWrongSessionId,
     IllegalHelloRetryRequestWithInvalidEch,
     IllegalMiddleboxChangeCipherSpec,
@@ -1188,9 +1272,12 @@ pub enum PeerMisbehaved {
     MessageInterleavedWithHandshakeMessage,
     MissingBinderInPskExtension,
     MissingKeyShare,
+    MissingPskExtensionInSecondClientHello,
     MissingPskModesExtension,
     MissingQuicTransportParameters,
     NoCertificatesPresented,
+    NonEmptyRenegotiationInfo,
+    NonEmptySessionIdInQuic,
     OfferedDuplicateCertificateCompressions,
     OfferedDuplicateKeyShares,
     OfferedEarlyDataWithOldProtocolVersion,
@@ -1205,8 +1292,11 @@ pub enum PeerMisbehaved {
     ResumptionOfferedWithVariedEms,
     ResumptionOfferedWithIncompatibleCipherSuite,
     SelectedDifferentCipherSuiteAfterRetry,
+    SelectedDifferentProtocolVersionAfterRetry,
     SelectedInvalidPsk,
+    SelectedPskWithRejectedEch,
     SelectedTls12UsingTls13VersionExtension,
+    SelectedTls13UsingLegacyVersionField,
     SelectedUnofferedApplicationProtocol,
     SelectedUnofferedCertCompression,
     SelectedUnofferedCipherSuite,
@@ -1225,12 +1315,14 @@ pub enum PeerMisbehaved {
     TooManyWarningAlertsReceived,
     TooMuchEarlyDataReceived,
     UnexpectedCleartextExtension,
+    UnmatchedSessionId,
     UnsolicitedCertExtension,
     UnsolicitedEncryptedExtension,
     UnsolicitedSctList,
     UnsolicitedServerHelloExtension,
     WrongGroupForKeyShare,
     UnsolicitedEchExtension,
+    IllegalTls13ContentType,
 }
 
 impl From<PeerMisbehaved> for AlertDescription {
@@ -1245,7 +1337,8 @@ impl From<PeerMisbehaved> for AlertDescription {
 
             PeerMisbehaved::IllegalMiddleboxChangeCipherSpec
             | PeerMisbehaved::KeyEpochWithPendingFragment
-            | PeerMisbehaved::KeyUpdateReceivedInQuicConnection => Self::UnexpectedMessage,
+            | PeerMisbehaved::KeyUpdateReceivedInQuicConnection
+            | PeerMisbehaved::IllegalTls13ContentType => Self::UnexpectedMessage,
 
             PeerMisbehaved::IllegalWarningAlert(_) => Self::DecodeError,
 
@@ -1257,10 +1350,16 @@ impl From<PeerMisbehaved> for AlertDescription {
             | PeerMisbehaved::SelectedUnofferedCertCompression => Self::BadCertificate,
 
             PeerMisbehaved::MissingKeyShare
+            | PeerMisbehaved::MissingPskExtensionInSecondClientHello
             | PeerMisbehaved::MissingPskModesExtension
             | PeerMisbehaved::MissingQuicTransportParameters => Self::MissingExtension,
 
             PeerMisbehaved::NoCertificatesPresented => Self::CertificateRequired,
+
+            PeerMisbehaved::NonEmptyRenegotiationInfo => Self::HandshakeFailure,
+
+            PeerMisbehaved::IllegalHelloRetryRequestWithWrongLegacyVersion
+            | PeerMisbehaved::SelectedTls13UsingLegacyVersionField => Self::ProtocolVersion,
 
             _ => Self::IllegalParameter,
         }
@@ -1276,8 +1375,9 @@ impl From<PeerMisbehaved> for AlertDescription {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PeerIncompatible {
+    ClientCertificateTypeExtensionRequired,
     EcPointsExtensionRequired,
-    ExtendedMasterSecretExtensionRequired,
+    ExtendedMainSecretExtensionRequired,
     IncorrectCertificateTypeExtension,
     KeyShareExtensionRequired,
     MultipleRawKeys,
@@ -1299,7 +1399,6 @@ pub enum PeerIncompatible {
     Tls13RequiredForQuic,
     UncompressedEcPointsRequired,
     UnknownCertificateType(u8),
-    UnsolicitedCertificateTypeExtension,
 }
 
 impl From<PeerIncompatible> for AlertDescription {
@@ -1313,7 +1412,10 @@ impl From<PeerIncompatible> for AlertDescription {
             | PeerIncompatible::Tls12NotOfferedOrEnabled
             | PeerIncompatible::Tls13RequiredForQuic => Self::ProtocolVersion,
 
-            PeerIncompatible::UnknownCertificateType(_) => Self::UnsupportedCertificate,
+            PeerIncompatible::KeyShareExtensionRequired => Self::MissingExtension,
+
+            PeerIncompatible::IncorrectCertificateTypeExtension
+            | PeerIncompatible::UnknownCertificateType(_) => Self::UnsupportedCertificate,
 
             _ => Self::HandshakeFailure,
         }
@@ -1357,7 +1459,7 @@ impl fmt::Display for ExtendedKeyPurpose {
             Self::Other(values) => {
                 for (i, value) in values.iter().enumerate() {
                     if i > 0 {
-                        write!(f, ", ")?;
+                        write!(f, ".")?;
                     }
                     write!(f, "{value}")?;
                 }
@@ -1423,7 +1525,7 @@ pub enum CertRevocationListError {
     /// The CRL contained a revoked certificate with an unsupported revocation reason.
     /// See RFC 5280 Section 5.3.1[^1] for a list of supported revocation reasons.
     ///
-    /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5.3.1>
+    /// [^1]: <https://www.rfc-editor.org/info/rfc5280#section-5.3.1>
     UnsupportedRevocationReason,
 }
 
@@ -1535,14 +1637,14 @@ pub enum ApiMisuse {
     /// Trying to resume a session with an unknown cipher suite.
     ResumingFromUnknownCipherSuite(CipherSuite),
 
-    /// The [`KeyingMaterialExporter`][] was already consumed.
+    /// The [`KeyingMaterialExporter`][] was already consumed or is not yet available.
     ///
     /// Methods that obtain an exporter (eg, [`Connection::exporter()`][]) can only
     /// be used once.  This error is returned on subsequent calls.
     ///
     /// [`KeyingMaterialExporter`]: crate::KeyingMaterialExporter
     /// [`Connection::exporter()`]: crate::Connection::exporter()
-    ExporterAlreadyUsed,
+    ExporterNotAvailable,
 
     /// The `context` parameter to [`KeyingMaterialExporter::derive()`][] was too long.
     ///
@@ -1550,6 +1652,13 @@ pub enum ApiMisuse {
     ///
     /// [`KeyingMaterialExporter::derive()`]: crate::KeyingMaterialExporter::derive()
     ExporterContextTooLong,
+
+    /// The `label` parameter to [`KeyingMaterialExporter::derive()`][] was too long.
+    ///
+    /// For TLS1.3 connections (only) this parameter is limited to 249 bytes.
+    ///
+    /// [`KeyingMaterialExporter::derive()`]: crate::KeyingMaterialExporter::derive()
+    ExporterLabelTooLong,
 
     /// The `output` object for [`KeyingMaterialExporter::derive()`][] was too long.
     ///
@@ -1586,6 +1695,9 @@ pub enum ApiMisuse {
     /// QUIC attempted with a configuration that does not support a ciphersuite that supports QUIC.
     NoQuicCompatibleCipherSuites,
 
+    /// QUIC attempted without a QUIC-compatible `TLS13_AES_128_GCM_SHA256` for initial packets.
+    NoQuicInitialCipherSuite,
+
     /// An empty certificate chain was provided.
     EmptyCertificateChain,
 
@@ -1611,9 +1723,6 @@ pub enum ApiMisuse {
     /// ECH attempted with a configuration that also supports TLS1.2.
     EchForbidsTls12Support,
 
-    /// The received plaintext buffer is full; read out some plaintext before receiving more.
-    ReceivedPlaintextBufferFull,
-
     /// Secret extraction operation attempted without opting-in to secret extraction.
     ///
     /// This is possible from [`Connection::dangerous_extract_secrets()`][crate::Connection::dangerous_extract_secrets].
@@ -1623,14 +1732,6 @@ pub enum ApiMisuse {
     /// is available.
     SecretExtractionRequiresPriorOptIn,
 
-    /// Secret extraction operation attempted without first extracting all pending
-    /// TLS data.
-    ///
-    /// See [`Self::SecretExtractionRequiresPriorOptIn`] for a list of the affected
-    /// functions.  You must ensure any prior generated TLS records are extracted
-    /// from the library before using one of these functions.
-    SecretExtractionWithPendingSendableData,
-
     /// Attempt to verify a certificate with an unsupported type.
     ///
     /// A verifier indicated support for a certificate type but then failed to verify the peer's
@@ -1639,6 +1740,20 @@ pub enum ApiMisuse {
 
     /// A verifier or resolver implementation signalled that it does not support any certificate types.
     NoSupportedCertificateTypes,
+
+    /// A certificate type was chosen that the peer did not offer.
+    ///
+    /// A [`ServerCredentialResolver`][] must return an identity of a type in
+    /// [`ClientHello::server_cert_types()`][], and [`ClientVerifier::choose_certificate_type()`][]
+    /// must return one of the types it is given. A [`ClientCredentialResolver`][] must return
+    /// an identity of the type given by [`CredentialRequest::negotiated_type()`][].
+    ///
+    /// [`ClientCredentialResolver`]: crate::client::ClientCredentialResolver
+    /// [`CredentialRequest::negotiated_type()`]: crate::client::CredentialRequest::negotiated_type()
+    /// [`ServerCredentialResolver`]: crate::server::ServerCredentialResolver
+    /// [`ClientHello::server_cert_types()`]: crate::server::ClientHello::server_cert_types()
+    /// [`ClientVerifier::choose_certificate_type()`]: crate::server::danger::ClientVerifier::choose_certificate_type()
+    UnofferedCertificateType,
 
     /// [`Nonce::to_array()`][] called with incorrect array size.
     ///
@@ -1665,36 +1780,45 @@ pub enum ApiMisuse {
         maximum: usize,
     },
 
-    /// Calling [`ServerConnection::set_resumption_data()`] must be done before
+    /// Calling [`Connection::set_resumption_data()`] must be done before
     /// any resumption is offered.
     ///
-    /// [`ServerConnection::set_resumption_data()`]: crate::server::ServerConnection::set_resumption_data()
+    /// [`Connection::set_resumption_data()`]: crate::Connection::set_resumption_data()
     ResumptionDataProvidedTooLate,
+
+    /// [`Connection::set_resumption_data()`] is limited to 32KB of data.
+    ///
+    /// [`Connection::set_resumption_data()`]: crate::Connection::set_resumption_data()
+    ResumptionDataTooLarge,
+
+    /// [`StoresServerSessions::lifetime()`] returned more than seven days.
+    ///
+    /// TLS 1.3 does not allow a ticket to live longer than that.
+    ///
+    /// [`StoresServerSessions::lifetime()`]: crate::server::StoresServerSessions::lifetime()
+    SessionLifetimeTooLong,
 
     /// [`KernelConnection::update_tx_secret()`] and associated are not available for TLS1.2 connections.
     ///
     /// [`KernelConnection::update_tx_secret()`]: crate::conn::kernel::KernelConnection::update_tx_secret()
     KeyUpdateNotAvailableForTls12,
 
-    /// [`ClientConnection::split()`] or [`ServerConnection::split()`] called during handshake.
+    /// [`KernelConnection::handle_new_session_ticket()`] and associated are not available for TLS1.2 connections.
     ///
-    /// [`ServerConnection::split()`]: crate::server::ServerConnection::split()
-    /// [`ClientConnection::split()`]: crate::client::ClientConnection::split()
+    /// [`KernelConnection::handle_new_session_ticket()`]: crate::conn::kernel::KernelConnection::handle_new_session_ticket()
+    KernelSessionTicketHandlingNotAvailableForTls12,
+
+    /// [`Connection::split()`][crate::Connection::split()] called during handshake.
     SplitDuringHandshake,
 
-    /// [`ClientConnection::split()`] or [`ServerConnection::split()`] called with pending plaintext or TLS data.
-    ///
-    /// [`ServerConnection::split()`]: crate::server::ServerConnection::split()
-    /// [`ClientConnection::split()`]: crate::client::ClientConnection::split()
-    SplitWithPendingBuffers,
+    /// Plaintext cannot be encrypted before the handshake is complete.
+    WriteBeforeHandshakeComplete,
 
-    /// An output buffer provided for encryption was too small.
-    EncryptBufferTooSmall {
-        /// The minimum required buffer length
-        required: usize,
-        /// The buffer length actually provided
-        provided: usize,
-    },
+    /// Plaintext cannot be encrypted after the send path has been closed.
+    WriteAfterSendPathClosed,
+
+    /// Secret extraction attempted while send data was pending.
+    KernelConnectionWithPendingSendData,
 }
 
 impl fmt::Display for ApiMisuse {
@@ -1748,58 +1872,3 @@ mod other_error {
 }
 
 pub use other_error::OtherError;
-
-/// An [`Error`] along with the (possibly encrypted) alert to send to
-/// the peer.
-pub struct ErrorWithAlert {
-    /// The error
-    pub error: Error,
-    pub(crate) data: Vec<u8>,
-}
-
-impl ErrorWithAlert {
-    pub(crate) fn new(error: Error, send_path: &mut SendPath) -> Self {
-        maybe_send_fatal_alert(send_path, &error);
-        Self {
-            error,
-            data: send_path.sendable_tls.take_one_vec(),
-        }
-    }
-
-    /// Consume any pending TLS data.
-    ///
-    /// The returned buffer will contain the alert, if one is to be sent.
-    pub fn take_tls_data(&mut self) -> Option<Vec<u8>> {
-        match self.data.is_empty() {
-            true => None,
-            false => Some(mem::take(&mut self.data)),
-        }
-    }
-}
-
-impl Deref for ErrorWithAlert {
-    type Target = Error;
-
-    fn deref(&self) -> &Self::Target {
-        &self.error
-    }
-}
-
-/// Direct conversion with no alert.
-impl From<Error> for ErrorWithAlert {
-    fn from(error: Error) -> Self {
-        Self {
-            error,
-            data: Vec::new(),
-        }
-    }
-}
-
-impl fmt::Debug for ErrorWithAlert {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ErrorWithAlert")
-            .field("error", &self.error)
-            .field("data", &self.data.len())
-            .finish_non_exhaustive()
-    }
-}

@@ -17,11 +17,12 @@ use crate::error::{ApiMisuse, Error, InvalidMessage, PeerIncompatible};
 use crate::msgs::{Codec, Reader};
 use crate::server::{ClientHello, ServerCredentialResolver};
 use crate::sync::Arc;
+pub use crate::verify::VerifiedIdentity;
 #[cfg(feature = "webpki")]
 use crate::webpki::ParsedCertificate;
 use crate::{DynHasher, SignerPublicKey, x509};
 
-/// Server certificate resolver which always resolves to the same identity and key.
+/// Certificate resolver which always resolves to the same identity and key.
 ///
 /// For use with [`ConfigBuilder::with_server_credential_resolver()`] or
 /// [`ConfigBuilder::with_client_credential_resolver()`].
@@ -71,15 +72,23 @@ impl ClientCredentialResolver for SingleCredential {
 
 impl ServerCredentialResolver for SingleCredential {
     fn resolve(&self, client_hello: &ClientHello<'_>) -> Result<SelectedCredential, Error> {
+        if !client_hello
+            .server_cert_types()
+            .contains(
+                &self
+                    .credentials
+                    .identity
+                    .certificate_type(),
+            )
+        {
+            return Err(PeerIncompatible::IncorrectCertificateTypeExtension.into());
+        }
+
         self.credentials
             .signer(client_hello.signature_schemes())
             .ok_or(Error::PeerIncompatible(
                 PeerIncompatible::NoSignatureSchemesInCommon,
             ))
-    }
-
-    fn supported_certificate_types(&self) -> &'static [CertificateType] {
-        self.types
     }
 }
 
@@ -90,7 +99,7 @@ impl ServerCredentialResolver for SingleCredential {
 /// when the client/server is configured to use raw public keys instead of
 /// certificates.
 ///
-/// [RFC 7250]: https://tools.ietf.org/html/rfc7250
+/// [RFC 7250]: https://www.rfc-editor.org/info/rfc7250
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Credentials {
@@ -127,24 +136,30 @@ impl Credentials {
 
     /// Make a new [`Credentials`], with the given identity and key.
     ///
-    /// Yields [`Error::InconsistentKeys`] if the `identity` is `X509` and the end-entity certificate's subject
-    /// public key info does not match that of the `key`'s public key, or if the `key` does not
-    /// have a public key.
+    /// Yields [`Error::InconsistentKeys`] if the public key asserted by `identity` does not match
+    /// that derived from `key`, or if the `key` cannot derive its public key.
+    ///
+    /// Use [`Self::new_unchecked()`] to avoid this consistency check.
     ///
     /// This constructor should be used with all [`SigningKey`] implementations
-    /// that can provide a public key, including those provided by rustls itself.
+    /// that can provide a public key.
     #[cfg(feature = "webpki")]
     pub fn new(identity: Arc<Identity<'static>>, key: Box<dyn SigningKey>) -> Result<Self, Error> {
-        if let Identity::X509(CertificateIdentity { end_entity, .. }) = &*identity {
-            let parsed = ParsedCertificate::try_from(end_entity)?;
-            match (key.public_key(), parsed.subject_public_key_info()) {
-                (None, _) => return Err(Error::InconsistentKeys(InconsistentKeys::Unknown)),
-                (Some(key_spki), cert_spki) if key_spki != cert_spki => {
-                    return Err(Error::InconsistentKeys(InconsistentKeys::KeyMismatch));
-                }
-                _ => {}
+        let id_spki = match &*identity {
+            Identity::X509(CertificateIdentity { end_entity, .. }) => {
+                let parsed = ParsedCertificate::try_from(end_entity)?;
+                &parsed.subject_public_key_info()
             }
+            Identity::RawPublicKey(spki) => spki,
         };
+
+        match (key.public_key(), id_spki) {
+            (None, _) => return Err(Error::InconsistentKeys(InconsistentKeys::Unknown)),
+            (Some(key_spki), id_spki) if key_spki != *id_spki => {
+                return Err(Error::InconsistentKeys(InconsistentKeys::KeyMismatch));
+            }
+            _ => {}
+        }
 
         Ok(Self {
             identity,
@@ -153,13 +168,13 @@ impl Credentials {
         })
     }
 
-    /// Make a new `Credentials` from a raw private key.
+    /// Make a new `Credentials` without a consistency check.
     ///
-    /// Unlike [`Credentials::new()`], this does not check that the end-entity certificate's
-    /// subject key matches `key`'s public key.
+    /// Unlike [`Credentials::new()`], this does not check if the public key asserted by `identity`
+    /// matches that derived from `key`.
     ///
     /// This avoids parsing the end-entity certificate, which is useful when using client
-    /// certificates that are not fully standards compliant, but known to usable by the peer.
+    /// certificates that are not fully standards compliant, but known to be usable by the peer.
     pub fn new_unchecked(identity: Arc<Identity<'static>>, key: Box<dyn SigningKey>) -> Self {
         Self {
             identity,
@@ -170,7 +185,7 @@ impl Credentials {
 
     /// Attempt to produce a `SelectedCredential` using one of the given signature schemes.
     ///
-    /// Calls [`SigningKey::choose_scheme()`] and propagates `cert_chain` and `ocsp`.
+    /// Calls [`SigningKey::choose_scheme()`] and propagates `identity` and `ocsp`.
     pub fn signer(&self, sig_schemes: &[SignatureScheme]) -> Option<SelectedCredential> {
         Some(SelectedCredential {
             identity: self.identity.clone(),
@@ -216,14 +231,14 @@ pub enum Identity<'a> {
     ///
     /// This is the most common case.
     X509(CertificateIdentity<'a>),
-    /// A raw public key, as defined in [RFC 7250](https://tools.ietf.org/html/rfc7250).
+    /// A raw public key, as defined in [RFC 7250](https://www.rfc-editor.org/info/rfc7250).
     RawPublicKey(SubjectPublicKeyInfoDer<'a>),
 }
 
 impl<'a> Identity<'a> {
     /// Create a `PeerIdentity::X509` from a certificate chain.
     ///
-    /// Returns `None` if `cert_chain` is empty.
+    /// Returns `Err(ApiMisuse::EmptyCertificateChain)` if `cert_chain` is empty.
     pub fn from_cert_chain(mut cert_chain: Vec<CertificateDer<'a>>) -> Result<Self, ApiMisuse> {
         let mut iter = cert_chain.drain(..);
         let Some(first) = iter.next() else {
@@ -283,6 +298,13 @@ impl<'a> Identity<'a> {
         }
     }
 
+    pub(crate) fn certificate_type(&self) -> CertificateType {
+        match self {
+            Self::X509(_) => CertificateType::X509,
+            Self::RawPublicKey(_) => CertificateType::RawPublicKey,
+        }
+    }
+
     /// Get the public key of this identity as a `SignerPublicKey`.
     pub fn as_signer(&self) -> SignerPublicKey<'_> {
         match self {
@@ -322,6 +344,12 @@ impl<'a> Codec<'a> for Identity<'a> {
                 "invalid PeerIdentity discriminant",
             )),
         }
+    }
+}
+
+impl<'a> From<VerifiedIdentity<'a>> for Identity<'a> {
+    fn from(val: VerifiedIdentity<'a>) -> Self {
+        val.into_inner()
     }
 }
 
@@ -384,9 +412,7 @@ impl<'a> CertificateIdentity<'a> {
 /// This interface is used by rustls to use a private signing key
 /// for authentication.  This includes server and client authentication.
 ///
-/// Objects of this type are always used within Rustls as
-/// `Arc<dyn SigningKey>`. There are no concrete public structs in Rustls
-/// that implement this trait.
+/// Objects of this type are always used within Rustls as `Box<dyn SigningKey>`.
 ///
 /// You can obtain a `SigningKey` by calling the [`KeyProvider::load_private_key()`]
 /// method, which is usually referenced via [`CryptoProvider::key_provider`].
@@ -398,7 +424,7 @@ impl<'a> CertificateIdentity<'a> {
 ///
 /// A signing key created outside of the `KeyProvider` extension trait can be used
 /// to create a [`Credentials`], which in turn can be used to create a
-/// [`ServerNameResolver`]. Alternately, a `Credentials` can be returned from a
+/// [`ServerNameResolver`]. Alternately, a `SelectedCredential` can be returned from a
 /// custom implementation of the [`ServerCredentialResolver`] or [`ClientCredentialResolver`] traits.
 ///
 /// [`KeyProvider::load_private_key()`]: crate::crypto::KeyProvider::load_private_key
@@ -476,7 +502,7 @@ pub fn public_key_to_spki(
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InconsistentKeys {
-    /// The public key returned by the [`SigningKey`] does not match the public key information in the certificate.
+    /// The public key returned by the [`SigningKey`] does not match the public key asserted by the identity.
     ///
     /// [`SigningKey`]: crate::crypto::SigningKey
     KeyMismatch,

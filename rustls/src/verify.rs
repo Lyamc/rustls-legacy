@@ -1,6 +1,9 @@
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt::Debug;
 use core::hash::Hasher;
+use core::ops::Deref;
+use core::time::Duration;
 
 use pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 
@@ -12,28 +15,21 @@ use crate::msgs::{Codec, ListLength, MaybeEmpty, NonEmpty, Reader, SizedPayload,
 use crate::sync::Arc;
 use crate::x509::wrap_in_sequence;
 
-// Marker types.  These are used to bind the fact some verification
-// (certificate chain or handshake signature) has taken place into
-// protocol states.  We use this to have the compiler check that there
-// are no 'goto fail'-style elisions of important checks before we
-// reach the traffic stage.
-//
-// These types are public, but cannot be directly constructed.  This
-// means their origins can be precisely determined by looking
-// for their `assertion` constructors.
-
 /// Something that can verify a server certificate chain, and verify
 /// signatures made by certificates.
-pub trait ServerVerifier: Debug + Send + Sync {
+pub trait ServerVerifier: Debug + Send + Sync + Any {
     /// Verify the server's identity.
     ///
     /// Note that none of the certificates have been parsed yet, so it is the responsibility of
     /// the implementer to handle invalid data. It is recommended that the implementer returns
     /// [`Error::InvalidCertificate`] containing [`CertificateError::BadEncoding`] when these cases are encountered.
     ///
-    /// [Certificate]: https://datatracker.ietf.org/doc/html/rfc8446#section-4.4.2
+    /// [Certificate]: https://www.rfc-editor.org/info/rfc9846#section-4.5.1
     /// [`CertificateError::BadEncoding`]: crate::error::CertificateError::BadEncoding
-    fn verify_identity(&self, identity: &ServerIdentity<'_>) -> Result<PeerVerified, Error>;
+    fn verify_identity<'a>(
+        &self,
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error>;
 
     /// Verify a signature allegedly by the given server certificate.
     ///
@@ -42,7 +38,7 @@ pub trait ServerVerifier: Debug + Send + Sync {
     /// connection.
     ///
     /// This method is only called for TLS1.2 handshakes.  Note that, in TLS1.2,
-    /// SignatureSchemes such as `SignatureScheme::ECDSA_NISTP256_SHA256` are not
+    /// SignatureSchemes such as [`SignatureScheme::ECDSA_NISTP256_SHA256`] are not
     /// in fact bound to the specific curve implied in their name.
     fn verify_tls12_signature(
         &self,
@@ -83,7 +79,7 @@ pub trait ServerVerifier: Debug + Send + Sync {
     /// Returning an empty slice will result in an error. The default implementation signals
     /// support for X.509 certificates. Implementations should return the same value every time.
     ///
-    /// See [RFC 7250](https://tools.ietf.org/html/rfc7250) for more information.
+    /// See [RFC 7250](https://www.rfc-editor.org/info/rfc7250) for more information.
     fn supported_certificate_types(&self) -> &'static [CertificateType] {
         &[CertificateType::X509]
     }
@@ -93,7 +89,7 @@ pub trait ServerVerifier: Debug + Send + Sync {
     /// If specified, will be sent as the [`certificate_authorities`] extension in ClientHello.
     /// Note that this is only applicable to TLS 1.3.
     ///
-    /// [`certificate_authorities`]: https://datatracker.ietf.org/doc/html/rfc8446#section-4.2.4
+    /// [`certificate_authorities`]: https://www.rfc-editor.org/info/rfc9846#section-4.3.4
     fn root_hint_subjects(&self) -> Option<Arc<[DistinguishedName]>> {
         None
     }
@@ -105,23 +101,23 @@ pub trait ServerVerifier: Debug + Send + Sync {
 /// Data required to verify a server's identity.
 #[non_exhaustive]
 #[derive(Debug)]
-pub struct ServerIdentity<'a> {
+pub struct ServerIdentity<'a, 'b> {
     /// Identity information presented by the server.
-    pub identity: &'a Identity<'a>,
+    pub identity: &'b Identity<'a>,
     /// The server name the client specified when connecting to the server.
-    pub server_name: &'a ServerName<'a>,
+    pub server_name: &'b ServerName<'a>,
     /// OCSP response stapled to the server's `Certificate` message, if any.
     ///
     /// Empty if no OCSP response was received, and that also
     /// covers the case where `request_ocsp_response()` returns false.
-    pub ocsp_response: &'a [u8],
+    pub ocsp_response: &'b [u8],
     /// Current time against which time-sensitive inputs should be validated.
     pub now: UnixTime,
 }
 
-impl<'a> ServerIdentity<'a> {
+impl<'a, 'b> ServerIdentity<'a, 'b> {
     /// Create a new `ServerIdentity` instance with empty OCSP response.
-    pub fn new(identity: &'a Identity<'a>, server_name: &'a ServerName<'a>, now: UnixTime) -> Self {
+    pub fn new(identity: &'b Identity<'a>, server_name: &'b ServerName<'a>, now: UnixTime) -> Self {
         Self {
             identity,
             server_name,
@@ -140,7 +136,10 @@ pub trait ClientVerifier: Debug + Send + Sync {
     /// a [`CertificateError::BadEncoding`] error when these cases are encountered.
     ///
     /// [`CertificateError::BadEncoding`]: crate::error::CertificateError::BadEncoding
-    fn verify_identity(&self, identity: &ClientIdentity<'_>) -> Result<PeerVerified, Error>;
+    fn verify_identity<'a>(
+        &self,
+        identity: &ClientIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error>;
 
     /// Verify a signature allegedly by the given client certificate.
     ///
@@ -195,10 +194,10 @@ pub trait ClientVerifier: Debug + Send + Sync {
     /// should customize the hints list to include the subject of the cross-signed issuer in addition
     /// to the subjects from the root cert store.
     ///
-    /// [subjects]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.1.2.6
-    /// [RFC 5280 A.1]: https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
-    /// [`CertificateRequest`]: https://datatracker.ietf.org/doc/html/rfc8446#section-4.3.2
-    /// [`certificate_authorities`]: https://datatracker.ietf.org/doc/html/rfc8446#section-4.2.4
+    /// [subjects]: https://www.rfc-editor.org/info/rfc5280#section-4.1.2.6
+    /// [RFC 5280 A.1]: https://www.rfc-editor.org/info/rfc5280#appendix-A.1
+    /// [`CertificateRequest`]: https://www.rfc-editor.org/info/rfc9846#section-4.4.2
+    /// [`certificate_authorities`]: https://www.rfc-editor.org/info/rfc9846#section-4.3.4
     fn root_hint_subjects(&self) -> Arc<[DistinguishedName]>;
 
     /// Return `true` to require a client certificate and `false` to make
@@ -220,23 +219,33 @@ pub trait ClientVerifier: Debug + Send + Sync {
     /// This should be in priority order, with the most preferred first.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme>;
 
-    /// Returns which [`CertificateType`]s this verifier supports.
+    /// Chooses the type of certificate the client should send, from those it offers.
     ///
-    /// Returning an empty slice will result in an error. The default implementation signals
-    /// support for X.509 certificates. Implementations should return the same value every time.
+    /// `offered` is the client's `client_certificate_type` extension, in its order of
+    /// preference, or [`CertificateType::X509`] alone if it did not send one. The chosen
+    /// type must be one of these; otherwise the handshake fails with
+    /// [`ApiMisuse::UnofferedCertificateType`]. Returning `None` fails the handshake with
+    /// [`PeerIncompatible::IncorrectCertificateTypeExtension`].
     ///
-    /// See [RFC 7250](https://tools.ietf.org/html/rfc7250) for more information.
-    fn supported_certificate_types(&self) -> &'static [CertificateType] {
-        &[CertificateType::X509]
+    /// The default implementation chooses X.509 if it is offered.
+    ///
+    /// See [RFC 7250](https://www.rfc-editor.org/info/rfc7250) for more information.
+    ///
+    /// [`ApiMisuse::UnofferedCertificateType`]: crate::error::ApiMisuse::UnofferedCertificateType
+    /// [`PeerIncompatible::IncorrectCertificateTypeExtension`]: crate::error::PeerIncompatible::IncorrectCertificateTypeExtension
+    fn choose_certificate_type(&self, offered: &[CertificateType]) -> Option<CertificateType> {
+        offered
+            .contains(&CertificateType::X509)
+            .then_some(CertificateType::X509)
     }
 }
 
 /// Data required to verify a client's identity.
 #[non_exhaustive]
 #[derive(Debug)]
-pub struct ClientIdentity<'a> {
+pub struct ClientIdentity<'a, 'b> {
     /// Identity information presented by the client.
-    pub identity: &'a Identity<'a>,
+    pub identity: &'b Identity<'a>,
     /// Current time against which time-sensitive inputs should be validated.
     pub now: UnixTime,
 }
@@ -263,22 +272,25 @@ pub struct SignatureVerificationInput<'a> {
 pub enum SignerPublicKey<'a> {
     /// An X.509 certificate for the signing peer.
     X509(&'a CertificateDer<'a>),
-    /// A raw public key, as defined in [RFC 7250](https://tools.ietf.org/html/rfc7250).
+    /// A raw public key, as defined in [RFC 7250](https://www.rfc-editor.org/info/rfc7250).
     RawPublicKey(&'a SubjectPublicKeyInfoDer<'a>),
 }
 
 /// Turns off client authentication.
 ///
 /// In contrast to using
-/// `WebPkiClientVerifier::builder(roots).allow_unauthenticated().build()`, the `NoClientAuth`
-/// `ClientVerifier` will not offer client authentication at all, vs offering but not
+/// `WebPkiClientVerifier::builder(roots, provider).allow_unauthenticated().build()`, the [`NoClientAuth`]
+/// [`ClientVerifier`] will not offer client authentication at all, versus offering but not
 /// requiring it.
 #[expect(clippy::exhaustive_structs)]
 #[derive(Debug)]
 pub struct NoClientAuth;
 
 impl ClientVerifier for NoClientAuth {
-    fn verify_identity(&self, _identity: &ClientIdentity<'_>) -> Result<PeerVerified, Error> {
+    fn verify_identity<'a>(
+        &self,
+        _identity: &ClientIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
         unimplemented!();
     }
 
@@ -348,8 +360,8 @@ impl Codec<'_> for DigitallySignedStruct {
 wrapped_payload!(
     /// A `DistinguishedName` is a `Vec<u8>` wrapped in internal types.
     ///
-    /// It contains the DER or BER encoded [`Subject` field from RFC 5280](https://datatracker.ietf.org/doc/html/rfc5280#section-4.1.2.6)
-    /// for a single certificate. The Subject field is [encoded as an RFC 5280 `Name`](https://datatracker.ietf.org/doc/html/rfc5280#page-116).
+    /// It contains the DER or BER encoded [`Subject` field from RFC 5280](https://www.rfc-editor.org/info/rfc5280#section-4.1.2.6)
+    /// for a single certificate. The Subject field is [encoded as an RFC 5280 `Name`](https://www.rfc-editor.org/info/rfc5280#page-116).
     /// It can be decoded using [x509-parser's FromDer trait](https://docs.rs/x509-parser/latest/x509_parser/prelude/trait.FromDer.html).
     ///
     /// ```ignore
@@ -359,7 +371,7 @@ wrapped_payload!(
     /// }
     /// ```
     ///
-    /// The TLS encoding is defined in RFC5246: `opaque DistinguishedName<1..2^16-1>;`
+    /// The TLS encoding is defined in RFC 5246: `opaque DistinguishedName<1..2^16-1>;`
     pub struct DistinguishedName,
     SizedPayload<u16, NonEmpty>,
 );
@@ -384,11 +396,21 @@ impl PartialEq for DistinguishedName {
     }
 }
 
-/// RFC8446: `DistinguishedName authorities<3..2^16-1>;` however,
-/// RFC5246: `DistinguishedName certificate_authorities<0..2^16-1>;`
+/// RFC 9846: `DistinguishedName authorities<3..2^16-1>;` however,
+/// RFC 5246: `DistinguishedName certificate_authorities<0..2^16-1>;`
 impl TlsListElement for DistinguishedName {
     const SIZE_LEN: ListLength = ListLength::U16;
 }
+
+// Marker types.  These are used to bind the fact some verification
+// (certificate chain or handshake signature) has taken place into
+// protocol states.  We use this to have the compiler check that there
+// are no 'goto fail'-style elisions of important checks before we
+// reach the traffic stage.
+//
+// These types are public, but cannot be directly constructed.  This
+// means their origins can be precisely determined by looking
+// for their `assertion` constructors.
 
 /// Zero-sized marker type representing verification of a signature.
 #[derive(Debug)]
@@ -412,12 +434,80 @@ impl FinishedMessageVerified {
 
 /// Zero-sized marker type representing verification of the peer's identity.
 #[derive(Debug)]
-pub struct PeerVerified(());
+pub(crate) struct PeerVerified(());
 
-impl PeerVerified {
-    /// Make a `PeerVerified`
-    pub fn assertion() -> Self {
-        Self(())
+/// A peer's identity, which has been verified.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct VerifiedIdentity<'a> {
+    /// The identity.
+    pub identity: Identity<'a>,
+    /// The last moment at which the verification of this identity holds, if known.
+    ///
+    /// For example, this could be the earliest `notAfter` time of the certificates
+    /// used to verify the identity.  rustls uses this to limit the lifetime of
+    /// resumption sessions, so that they cannot outlive the verification of the
+    /// identity they were established with.
+    pub expiry: Option<UnixTime>,
+}
+
+impl<'a> VerifiedIdentity<'a> {
+    /// Make a `VerifiedIdentity`, noting that `identity` has been verified somehow.
+    ///
+    /// `expiry` is used to bound the assertion of the identity.  If `None`, it
+    /// lasts forever.
+    pub fn assertion(identity: Identity<'a>, expiry: Option<UnixTime>) -> Self {
+        Self { identity, expiry }
+    }
+
+    /// Convert the value into an owned one.
+    ///
+    /// This is a straight move if the value is already owned.
+    pub fn into_owned(self) -> VerifiedIdentity<'static> {
+        VerifiedIdentity {
+            identity: self.identity.into_owned(),
+            expiry: self.expiry,
+        }
+    }
+
+    pub(crate) fn as_marker(&self) -> PeerVerified {
+        PeerVerified(())
+    }
+
+    pub(crate) fn into_inner(self) -> Identity<'a> {
+        self.identity
+    }
+}
+
+impl<'a> Codec<'a> for VerifiedIdentity<'a> {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.identity.encode(bytes);
+        match self.expiry {
+            Some(expiry) => {
+                1u8.encode(bytes);
+                expiry.as_secs().encode(bytes);
+            }
+            None => 0u8.encode(bytes),
+        }
+    }
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
+        let identity = Identity::read(r)?;
+        let expiry = match u8::read(r)? {
+            1 => Some(UnixTime::since_unix_epoch(Duration::from_secs(u64::read(
+                r,
+            )?))),
+            _ => None,
+        };
+        Ok(Self { identity, expiry })
+    }
+}
+
+impl<'a> Deref for VerifiedIdentity<'a> {
+    type Target = Identity<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.identity
     }
 }
 
@@ -425,10 +515,7 @@ impl PeerVerified {
 fn assertions_are_debug() {
     use std::format;
 
-    assert_eq!(
-        format!("{:?}", PeerVerified::assertion()),
-        "PeerVerified(())"
-    );
+    assert_eq!(format!("{:?}", PeerVerified(())), "PeerVerified(())");
     assert_eq!(
         format!("{:?}", HandshakeSignatureValid::assertion()),
         "HandshakeSignatureValid(())"

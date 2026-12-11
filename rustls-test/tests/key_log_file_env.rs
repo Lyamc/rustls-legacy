@@ -3,18 +3,6 @@
 use std::env;
 use std::sync::Mutex;
 
-#[cfg(feature = "ring")]
-#[path = "."]
-mod tests_with_ring {
-    use super::serialized;
-
-    rustls_test::provider_ring!();
-
-    #[path = "key_log_file_env/tests.rs"]
-    mod tests;
-}
-
-#[cfg(feature = "aws-lc-rs")]
 #[path = "."]
 mod tests_with_aws_lc_rs {
     use super::serialized;

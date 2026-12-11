@@ -1,12 +1,11 @@
 use core::mem;
 use core::ops::Range;
-use std::collections::VecDeque;
 
-use crate::crypto::cipher::{EncodedMessage, InboundOpaque, MessageError};
+use crate::crypto::cipher::{EncodableVersion, InboundOpaque, Record, RecordError};
 use crate::enums::{ContentType, ProtocolVersion};
 use crate::error::{Error, InvalidMessage};
 use crate::msgs::codec::{Codec, Reader, U24};
-use crate::msgs::{HEADER_SIZE, read_opaque_message_header};
+use crate::msgs::{HANDSHAKE_HEADER_LEN, HEADER_SIZE, read_record_header};
 
 mod buffers;
 use buffers::Coalescer;
@@ -24,10 +23,18 @@ pub fn fuzz_deframer(data: &[u8]) {
     assert!(deframer.processed() <= buf.len());
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Deframer {
-    /// Spans covering individual handshake payloads, in order of receipt.
-    spans: VecDeque<FragmentSpan>,
+    /// The first pending handshake message, which may be incomplete.
+    head: Option<FragmentSpan>,
+
+    /// Handshake data following `head`, which has not been dissected yet.
+    ///
+    /// This is only present while `head` is complete.
+    rest: Option<(Range<usize>, ProtocolVersion)>,
+
+    /// Whether any span declared a size exceeding `MAX_HANDSHAKE_SIZE`.
+    too_large: bool,
 
     /// Prefix of the buffer that has been processed so far.
     ///
@@ -52,17 +59,17 @@ impl Deframer {
     pub(crate) fn deframe<'a>(&mut self, buf: &'a mut [u8]) -> Option<Result<Deframed<'a>, Error>> {
         let mut reader = Reader::new(buf.get(self.processed..)?);
 
-        let (typ, version, len) = match read_opaque_message_header(&mut reader) {
+        let (typ, version, len) = match read_record_header(&mut reader) {
             Ok(header) => header,
             Err(err) => {
                 let err = match err {
-                    MessageError::TooShortForHeader | MessageError::TooShortForLength => {
+                    RecordError::TooShortForHeader | RecordError::TooShortForLength => {
                         return None;
                     }
-                    MessageError::InvalidEmptyPayload => InvalidMessage::InvalidEmptyPayload,
-                    MessageError::MessageTooLarge => InvalidMessage::MessageTooLarge,
-                    MessageError::InvalidContentType => InvalidMessage::InvalidContentType,
-                    MessageError::UnknownProtocolVersion => InvalidMessage::UnknownProtocolVersion,
+                    RecordError::InvalidEmptyPayload => InvalidMessage::InvalidEmptyPayload,
+                    RecordError::MessageTooLarge => InvalidMessage::MessageTooLarge,
+                    RecordError::InvalidContentType => InvalidMessage::InvalidContentType,
+                    RecordError::UnknownProtocolVersion => InvalidMessage::UnknownProtocolVersion,
                 };
                 return Some(Err(err.into()));
             }
@@ -76,9 +83,9 @@ impl Deframer {
         self.processed = end;
 
         Some(Ok(Deframed {
-            message: EncodedMessage {
+            record: Record {
                 typ,
-                version,
+                version: EncodableVersion::Legacy(version),
                 payload: InboundOpaque(&mut head[bounds.start + HEADER_SIZE..]),
             },
             bounds,
@@ -94,72 +101,25 @@ impl Deframer {
     pub(crate) fn input_quic(&mut self, buf: &mut [u8]) -> Result<(), InvalidMessage> {
         let bounds = self.processed..buf.len();
         self.processed += bounds.len();
-        self.input_message(ProtocolVersion::TLSv1_3, bounds, buf);
-        self.coalesce(buf)?;
-        Ok(())
+        self.input_message(ProtocolVersion::TLSv1_3, bounds, buf)
     }
 
     /// Accepts a message into the deframer.
     ///
-    /// `containing_buffer` allows mapping the message payload to its position
-    /// in the input buffer, and thereby avoid retaining a borrow on the input
-    /// buffer.
+    /// `bounds` allows mapping the message payload to its position in `containing_buffer`,
+    /// and thereby avoid retaining a borrow on the input buffer.
     ///
     /// That is required because our processing of handshake messages requires
     /// them to be contiguous (and avoiding that would mean supporting gather-based
     /// parsing in a large number of places, including `core`, `webpki`, and the
-    /// `CryptoProvider` interface).  `coalesce()` arranges for that to happen, but
-    /// to do so it needs to move the fragments together in the original buffer.
-    /// This would not be possible if the messages were borrowing from that buffer.
-    pub(crate) fn input_message(
-        &mut self,
-        version: ProtocolVersion,
-        bounds: Range<usize>,
-        buf: &[u8],
-    ) {
-        // if our last span is incomplete, we can blindly add this as a new span --
-        // no need to attempt parsing it with `DissectHandshakeIter`.
-        //
-        // `coalesce()` will later move this new message to be contiguous with
-        // `_last_incomplete`, and reparse the result.
-        //
-        // we cannot merge these processes, because `coalesce` mutates the underlying
-        // buffer, and `msg` borrows it.
-        if let Some(_last_incomplete) = self
-            .spans
-            .back()
-            .filter(|span| !span.is_complete())
-        {
-            self.spans.push_back(FragmentSpan {
-                version,
-                size: None,
-                bounds,
-            });
-            return;
-        }
-
-        // otherwise, we can expect `msg` to contain a handshake header introducing
-        // a new message (and perhaps several of them.)
-        let iter = DissectHandshakeIter {
-            version,
-            payload: &buf[bounds.start..bounds.end],
-            bounds,
-        };
-
-        for span in iter {
-            self.spans.push_back(span);
-        }
-    }
-
-    /// Coalesce the handshake portions of the given buffer,
-    /// if needed.
-    ///
-    /// This does nothing if there is nothing to do.
+    /// `CryptoProvider` interface).  This arranges for that to happen by moving
+    /// the fragments together in `containing_buffer`, which would not be possible
+    /// if the messages were borrowing from that buffer.
     ///
     /// In a normal TLS stream, handshake messages need not be contiguous.
     /// For example, each handshake message could be delivered in its own
-    /// outer TLS message.  This would mean the handshake messages are
-    /// separated by the outer TLS message headers, and likely also
+    /// outer TLS record.  This would mean the handshake messages are
+    /// separated by the outer TLS record headers, and likely also
     /// separated by encryption overhead (any explicit nonce in front,
     /// any padding and authentication tag afterwards).
     ///
@@ -169,20 +129,20 @@ impl Deframer {
     /// - the letter `H` for handshake payload octets
     /// - the letter `x` for octets in the buffer ignored by this code,
     ///
-    /// the buffer and `spans` data structure could look like:
+    /// the buffer and `head` could look like this when the second
+    /// fragment is input:
     ///
     /// ```text
     /// 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
     /// x x x x x h h h h H H H x x x x x H H H H H H x x x
     ///           '------------'          '----------'
-    ///            |                               |
-    /// spans = [ { bounds = (5, 12),              |
-    ///              size = Some(9), .. },         |
-    ///                                 { bounds = (17, 23), .. } ]
+    ///            |                       |
+    /// head = { bounds = (5, 12),         |
+    ///          size = Some(9), .. }      |
+    ///                                   bounds = (17, 23)
     /// ```
     ///
-    /// In this case, `requires_coalesce` returns `Some(0)`.  Then
-    /// `coalesce_one` moves the second range leftwards:
+    /// Since `head` is incomplete, the new fragment is moved leftwards:
     ///
     /// ```text
     /// 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
@@ -195,77 +155,118 @@ impl Deframer {
     ///                             to = (12, 18))
     /// ```
     ///
-    /// Leaving the buffer and spans:
+    /// Leaving the buffer and `head`:
     ///
     /// ```text
     /// 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
     /// x x x x x h h h h H H H H H H H H H x x x x x x x x
     ///           '------------------------'
     ///            |
-    /// spans = [ { bounds = (5, 18), size = Some(9), .. } ]
+    /// head = { bounds = (5, 18), size = Some(9), .. }
     /// ```
-    pub(crate) fn coalesce(&mut self, containing_buffer: &mut [u8]) -> Result<(), InvalidMessage> {
-        // Strategy: while there is work to do, scan `spans`
-        // for a pair where the first is not complete.  move
-        // the second down towards the first, then reparse the contents.
-        loop {
-            let limit = self.spans.len().saturating_sub(1);
-            let iter = self.spans.iter();
-            let Some(index) = iter
-                .enumerate()
-                .take(limit)
-                .find_map(|(i, span)| (!span.is_complete()).then_some(i))
-            else {
-                return Ok(());
-            };
+    pub(crate) fn input_message(
+        &mut self,
+        version: ProtocolVersion,
+        bounds: Range<usize>,
+        containing_buffer: &mut [u8],
+    ) -> Result<(), InvalidMessage> {
+        if bounds.is_empty() {
+            return Ok(());
+        }
 
-            let Some(second) = self.spans.remove(index + 1) else {
-                return Ok(());
-            };
-
-            let Some(mut first) = self.spans.remove(index) else {
-                self.spans.insert(index + 1, second);
-                return Ok(());
-            };
-
-            // move the entirety of `second` to be contiguous with `first`
-            let len = second.bounds.len();
-            let target = Range {
-                start: first.bounds.end,
-                end: first.bounds.end + len,
-            };
-
-            let mut coalescer = Coalescer::new(containing_buffer);
-            coalescer.copy_within(second.bounds, target);
-            let delocator = coalescer.delocator();
-
-            // now adjust `first` to cover both
-            first.bounds.end += len;
-
-            // finally, attempt to re-dissect `first`
-            let msg = EncodedMessage {
-                typ: ContentType::Handshake,
-                version: first.version,
-                payload: delocator.slice_from_range(&first.bounds),
-            };
-
-            let iter = DissectHandshakeIter {
-                version: first.version,
-                payload: msg.payload,
-                bounds: first.bounds.start..first.bounds.end,
-            };
-
-            let mut too_large = false;
-            for (i, span) in iter.enumerate() {
-                if span.size.unwrap_or_default() > MAX_HANDSHAKE_SIZE {
-                    too_large = true;
-                }
-                self.spans.insert(index + i, span);
+        let (version, bounds) = match (&mut self.head, &mut self.rest) {
+            // `bounds` introduces a new handshake message (and perhaps several of them)
+            (None, _) => (version, bounds),
+            // `bounds` continues `head`, so make them contiguous and reparse the result
+            (Some(head), _) if !head.is_complete() => {
+                let end = append(containing_buffer, head.bounds.end, bounds);
+                (head.version, head.bounds.start..end)
             }
-
-            if too_large {
-                return Err(InvalidMessage::HandshakePayloadTooLarge);
+            // data following a complete `head` is dissected once `head` is yielded
+            (Some(_), Some((rest, _))) => {
+                rest.end = append(containing_buffer, rest.end, bounds);
+                return Ok(());
             }
+            (Some(_), None) => {
+                self.rest = Some((bounds, version));
+                return Ok(());
+            }
+        };
+
+        self.dissect(version, bounds, containing_buffer);
+        match self.too_large {
+            true => Err(InvalidMessage::HandshakePayloadTooLarge),
+            false => Ok(()),
+        }
+    }
+
+    /// Yield the first complete [`FragmentSpan`] if any.
+    ///
+    /// Once it has been yielded, this dissects the next handshake message from `rest`,
+    /// reading its header from `containing_buffer`.
+    pub(crate) fn complete_span(
+        &mut self,
+        containing_buffer: &[u8],
+    ) -> Result<Option<FragmentSpan>, InvalidMessage> {
+        if self.too_large {
+            return Err(InvalidMessage::HandshakePayloadTooLarge);
+        }
+
+        let Some(head) = self
+            .head
+            .take_if(|head| head.is_complete())
+        else {
+            return Ok(None);
+        };
+
+        if let Some((bounds, version)) = self.rest.take() {
+            self.dissect(version, bounds, containing_buffer);
+        }
+
+        Ok(Some(head))
+    }
+
+    /// Dissect the first handshake message (or fragment of one) in `bounds` into `head`.
+    ///
+    /// `bounds` must be non-empty, and locates the data in `containing_buffer`.
+    ///
+    /// Only the first handshake message is dissected.  Any data following it is kept in
+    /// `rest`, which is dissected further once `head` has been yielded (see
+    /// [`Self::complete_span()`]).  This bounds the state we track, no matter how many
+    /// handshake messages the peer packs together.
+    fn dissect(
+        &mut self,
+        version: ProtocolVersion,
+        bounds: Range<usize>,
+        containing_buffer: &[u8],
+    ) {
+        let payload = Delocator::new(containing_buffer).slice_from_range(&bounds);
+
+        // If there is not enough data to have a header the length is unknown
+        let Some((header, body)) = payload.split_at_checked(HANDSHAKE_HEADER_LEN) else {
+            self.head = Some(FragmentSpan {
+                version,
+                size: None,
+                bounds,
+            });
+            return;
+        };
+
+        // safety: header[1..] is exactly 3 bytes, so `u24::read_bytes` cannot fail
+        let size = U24::read_bytes(&header[1..])
+            .unwrap()
+            .into();
+        self.too_large |= size > MAX_HANDSHAKE_SIZE;
+
+        let end = bounds.start + header.len() + Ord::min(size, body.len());
+        self.head = Some(FragmentSpan {
+            version,
+            size: Some(size),
+            bounds: bounds.start..end,
+        });
+
+        if end < bounds.end {
+            self.rest = Some((end..bounds.end, version));
         }
     }
 
@@ -273,27 +274,19 @@ impl Deframer {
     ///
     /// If this was the last pending handshake message, marks the processed
     /// buffer region for discard.
-    pub(crate) fn message<'b>(
+    pub(crate) fn record<'b>(
         &mut self,
         next_span: FragmentSpan,
         containing_buffer: &'b [u8],
-    ) -> EncodedMessage<&'b [u8]> {
-        if self.spans.is_empty() {
+    ) -> Record<&'b [u8]> {
+        if !self.is_active() {
             self.discard = self.processed;
         }
 
-        EncodedMessage {
+        Record {
             typ: ContentType::Handshake,
-            version: next_span.version,
+            version: EncodableVersion::Legacy(next_span.version),
             payload: Delocator::new(containing_buffer).slice_from_range(&next_span.bounds),
-        }
-    }
-
-    /// Yield the first complete [`FragmentSpan`] if any.
-    pub(crate) fn complete_span(&mut self) -> Option<FragmentSpan> {
-        match self.spans.front() {
-            Some(span) if span.is_complete() => self.spans.pop_front(),
-            _ => None,
         }
     }
 
@@ -301,13 +294,20 @@ impl Deframer {
     pub(crate) fn take_discard(&mut self) -> usize {
         let discard = mem::take(&mut self.discard);
         self.processed = self.processed.saturating_sub(discard);
-        for span in &mut self.spans {
-            span.bounds.start = span
-                .bounds
-                .start
-                .saturating_sub(discard);
-            span.bounds.end = span.bounds.end.saturating_sub(discard);
+
+        let head = self
+            .head
+            .as_mut()
+            .map(|span| &mut span.bounds);
+        let rest = self
+            .rest
+            .as_mut()
+            .map(|(bounds, _)| bounds);
+        for bounds in head.into_iter().chain(rest) {
+            bounds.start = bounds.start.saturating_sub(discard);
+            bounds.end = bounds.end.saturating_sub(discard);
         }
+
         discard
     }
 
@@ -321,17 +321,18 @@ impl Deframer {
         self.discard = discard;
     }
 
-    /// We are "aligned" if there is no partial fragments of a handshake message.
+    /// We are "aligned" if there are no pending handshake messages, complete or partial.
     pub(crate) fn aligned(&self) -> Option<HandshakeAlignedProof> {
-        self.spans
-            .iter()
-            .all(|span| span.is_complete())
-            .then_some(HandshakeAlignedProof(()))
+        // If we have a handshake span, either:
+        // - it is a full pending handshake message, or
+        // - it is not, which means it's a partial fragment
+        (!self.is_active()).then_some(HandshakeAlignedProof(()))
     }
 
     /// Do we have any message data, partial or otherwise?
     pub(crate) fn is_active(&self) -> bool {
-        !self.spans.is_empty()
+        // `rest` is only present while `head` is
+        self.head.is_some()
     }
 
     #[inline]
@@ -340,69 +341,17 @@ impl Deframer {
     }
 }
 
-impl Default for Deframer {
-    fn default() -> Self {
-        Self {
-            // capacity: a typical upper limit on handshake messages in
-            // a single flight
-            spans: VecDeque::with_capacity(16),
-            processed: 0,
-            discard: 0,
-        }
-    }
-}
-
-struct DissectHandshakeIter<'b> {
-    version: ProtocolVersion,
-    payload: &'b [u8],
-    bounds: Range<usize>,
-}
-
-impl Iterator for DissectHandshakeIter<'_> {
-    type Item = FragmentSpan;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.payload.is_empty() {
-            return None;
-        }
-
-        // If there is not enough data to have a header the length is unknown
-        let all = mem::take(&mut self.payload);
-        let Some((header, rest)) = all.split_at_checked(HANDSHAKE_HEADER_LEN) else {
-            return Some(FragmentSpan {
-                version: self.version,
-                size: None,
-                bounds: mem::take(&mut self.bounds),
-            });
-        };
-
-        // safety: header[1..] is exactly 3 bytes, so `u24::read_bytes` cannot fail
-        let size = U24::read_bytes(&header[1..])
-            .unwrap()
-            .into();
-
-        let payload = match rest.split_at_checked(size) {
-            Some((payload, rest)) => {
-                self.payload = rest;
-                payload
-            }
-            None => rest,
-        };
-
-        let span_len = header.len() + payload.len();
-        let bounds = self.bounds.start..self.bounds.start + span_len;
-        self.bounds = self.bounds.start + span_len..self.bounds.end;
-        Some(FragmentSpan {
-            version: self.version,
-            size: Some(size),
-            bounds,
-        })
-    }
+/// Move `from` within `containing_buffer` to start at `to`, returning its new end.
+fn append(containing_buffer: &mut [u8], to: usize, from: Range<usize>) -> usize {
+    let target = to..to + from.len();
+    let end = target.end;
+    Coalescer::new(containing_buffer).copy_within(from, target);
+    end
 }
 
 #[derive(Debug)]
 pub(crate) struct FragmentSpan {
-    /// version taken from containing message.
+    /// version taken from containing record.
     version: ProtocolVersion,
 
     /// size of the handshake message body (excluding header)
@@ -427,7 +376,7 @@ impl FragmentSpan {
 }
 
 pub(crate) struct Deframed<'a> {
-    pub(crate) message: EncodedMessage<InboundOpaque<'a>>,
+    pub(crate) record: Record<InboundOpaque<'a>>,
     pub(crate) bounds: Range<usize>,
 }
 
@@ -437,8 +386,6 @@ pub(crate) struct Deframed<'a> {
 #[must_use]
 #[derive(Clone, Copy)]
 pub(crate) struct HandshakeAlignedProof(());
-
-const HANDSHAKE_HEADER_LEN: usize = 1 + 3;
 
 /// TLS allows for handshake messages of up to 16MB.  We
 /// restrict that to 64KB to limit potential for denial-of-
@@ -461,30 +408,25 @@ mod tests {
         }
     }
 
-    fn add_bytes(deframer: &mut Deframer, range: Range<usize>, within: &[u8]) {
-        deframer.processed = range.end;
-        deframer.input_message(ProtocolVersion::TLSv1_3, range, within);
-    }
-
     #[test]
     fn coalesce() {
         let mut input = vec![0, 0, 0, 0x21, 0, 0, 0, 0, 0x01, 0xff, 0x00, 0x01];
         let mut deframer = Deframer::default();
 
-        add_bytes(&mut deframer, 3..4, &input);
-        add_bytes(&mut deframer, 4..6, &input);
-        add_bytes(&mut deframer, 8..10, &input);
+        add_bytes(&mut deframer, 3..4, &mut input).unwrap();
+        add_bytes(&mut deframer, 4..6, &mut input).unwrap();
+        add_bytes(&mut deframer, 8..10, &mut input).unwrap();
+        std::println!("deframer: {deframer:?}");
 
-        std::println!("before: {deframer:?}");
-        deframer.coalesce(&mut input).unwrap();
-        std::println!("after:  {deframer:?}");
-
-        let span = deframer.complete_span().unwrap();
-        let msg = deframer.message(span, &input);
-        std::println!("msg {msg:?}");
-        assert_eq!(msg.typ, ContentType::Handshake);
-        assert_eq!(msg.version, ProtocolVersion::TLSv1_3);
-        assert_eq!(msg.payload, &[0x21, 0x00, 0x00, 0x01, 0xff]);
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input);
+        std::println!("record {record:?}");
+        assert_eq!(record.typ, ContentType::Handshake);
+        assert_eq!(record.version.version(), ProtocolVersion::TLSv1_3);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x01, 0xff]);
 
         input.drain(..deframer.take_discard());
 
@@ -496,17 +438,18 @@ mod tests {
         let mut input = vec![0, 0, 0, 0x21, 0, 0, 5, 0, 0, 1, 2, 3, 4, 5, 0];
         let mut deframer = Deframer::default();
 
-        add_bytes(&mut deframer, 3..7, &input);
-        add_bytes(&mut deframer, 9..14, &input);
-        assert_eq!(deframer.spans.len(), 2);
+        add_bytes(&mut deframer, 3..7, &mut input).unwrap();
+        add_bytes(&mut deframer, 9..14, &mut input).unwrap();
 
-        deframer.coalesce(&mut input).unwrap();
-        let span = deframer.complete_span().unwrap();
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
 
-        let msg = std::dbg!(deframer.message(span, &input));
-        assert_eq!(msg.typ, ContentType::Handshake);
-        assert_eq!(msg.version, ProtocolVersion::TLSv1_3);
-        assert_eq!(msg.payload, &[0x21, 0x00, 0x00, 0x05, 1, 2, 3, 4, 5]);
+        let record = std::dbg!(deframer.record(span, &input));
+        assert_eq!(record.typ, ContentType::Handshake);
+        assert_eq!(record.version.version(), ProtocolVersion::TLSv1_3);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x05, 1, 2, 3, 4, 5]);
 
         input.drain(..deframer.take_discard());
 
@@ -519,33 +462,139 @@ mod tests {
         let mut input = vec![0x21, 0x01, 0x00, X, 0x00, 0xab, X];
         let mut deframer = Deframer::default();
 
-        // split header over multiple messages, which motivates doing
-        // this check in `coalesce()`
-        add_bytes(&mut deframer, 0..3, &input);
-        add_bytes(&mut deframer, 4..6, &input);
+        // split header over multiple records, which motivates doing
+        // this check after coalescing
+        add_bytes(&mut deframer, 0..3, &mut input).unwrap();
 
         assert_eq!(
-            deframer.coalesce(&mut input),
+            add_bytes(&mut deframer, 4..6, &mut input),
             Err(InvalidMessage::HandshakePayloadTooLarge)
         );
     }
 
     #[test]
+    fn coalesce_rejects_excess_size_message_needing_no_coalescing() {
+        const X: u8 = 0xff;
+        // a 0x010000-byte body (one over `MAX_HANDSHAKE_SIZE`) in a single
+        // fragment, so no merging is needed (the QUIC CRYPTO shape)
+        let mut input = vec![0x21, 0x01, 0x00, 0x00, X, X];
+        let mut deframer = Deframer::default();
+
+        assert_eq!(
+            add_bytes(&mut deframer, 0..6, &mut input),
+            Err(InvalidMessage::HandshakePayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn input_quic_dissects_lazily() {
+        // many empty handshake messages in a single QUIC CRYPTO buffer
+        const COUNT: usize = 1000;
+        let mut input = [0x21, 0, 0, 0].repeat(COUNT);
+        input.extend([0x21, 0, 0, 1]);
+
+        let mut deframer = Deframer::default();
+        deframer.input_quic(&mut input).unwrap();
+        assert_eq!(
+            deframer.rest,
+            Some((4..input.len(), ProtocolVersion::TLSv1_3))
+        );
+
+        for _ in 0..COUNT {
+            let span = deframer
+                .complete_span(&input)
+                .unwrap()
+                .unwrap();
+            let record = deframer.record(span, &input);
+            assert_eq!(record.payload, &[0x21, 0, 0, 0]);
+        }
+
+        // trailing incomplete message
+        assert!(
+            deframer
+                .complete_span(&input)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(deframer.rest, None);
+        assert!(deframer.aligned().is_none());
+    }
+
+    #[test]
+    fn complete_span_rejects_excess_size_message_following_complete_one() {
+        let mut input = vec![0x21, 0x00, 0x00, 0x00, 0x21, 0x01, 0x00, 0x00];
+        let mut deframer = Deframer::default();
+
+        // the second message is only dissected once the first has been yielded
+        add_bytes(&mut deframer, 0..8, &mut input).unwrap();
+
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x00]);
+
+        assert_eq!(
+            deframer.complete_span(&input).err(),
+            Some(InvalidMessage::HandshakePayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn coalesce_following_complete_message() {
+        const X: u8 = 0xff;
+        let mut input = vec![0x21, 0, 0, 0, 0x21, 0, 0, X, X, 2, 0xab, 0xcd, X];
+        let mut deframer = Deframer::default();
+
+        // the second message's header is split over two records, which arrive
+        // before the first message is yielded
+        add_bytes(&mut deframer, 0..7, &mut input).unwrap();
+        add_bytes(&mut deframer, 9..12, &mut input).unwrap();
+
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x00]);
+        assert_eq!(deframer.discard, 0);
+
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x02, 0xab, 0xcd]);
+
+        input.drain(..deframer.take_discard());
+        assert_eq!(input, &[X]);
+    }
+
+    #[test]
     fn iter_only_returns_full_messages() {
-        let input = [0, 0, 0, 0x21, 0, 0, 1, 0xab, 0x21, 0, 0, 1];
+        let mut input = [0, 0, 0, 0x21, 0, 0, 1, 0xab, 0x21, 0, 0, 1];
 
         let mut deframer = Deframer::default();
 
-        add_bytes(&mut deframer, 3..8, &input);
-        add_bytes(&mut deframer, 8..12, &input);
+        add_bytes(&mut deframer, 3..8, &mut input).unwrap();
+        add_bytes(&mut deframer, 8..12, &mut input).unwrap();
 
-        let span = deframer.complete_span().unwrap();
-        let msg = deframer.message(span, &input);
-        assert!(deframer.complete_span().is_none());
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input);
+        assert!(
+            deframer
+                .complete_span(&input)
+                .unwrap()
+                .is_none()
+        );
 
-        assert_eq!(msg.typ, ContentType::Handshake);
-        assert_eq!(msg.version, ProtocolVersion::TLSv1_3);
-        assert_eq!(msg.payload, &[0x21, 0x00, 0x00, 0x01, 0xab]);
+        assert_eq!(record.typ, ContentType::Handshake);
+        assert_eq!(record.version.version(), ProtocolVersion::TLSv1_3);
+        assert_eq!(record.payload, &[0x21, 0x00, 0x00, 0x01, 0xab]);
         // second span is incomplete, so no discard yet
         assert_eq!(deframer.discard, 0);
     }
@@ -557,27 +606,28 @@ mod tests {
 
         let mut deframer = Deframer::default();
         while let Some(result) = deframer.deframe(&mut input) {
-            let Deframed { message, bounds } = result.unwrap();
-            let plain = message.into_plain_message();
-            std::println!("message {plain:?}");
+            let Deframed { record, bounds } = result.unwrap();
+            let plain = record.into_plain_record();
+            std::println!("record {plain:?}");
 
-            deframer.input_message(
-                plain.version,
-                bounds.start + HEADER_SIZE..bounds.end,
-                &input,
-            );
+            deframer
+                .input_message(
+                    plain.version.version(),
+                    bounds.start + HEADER_SIZE..bounds.end,
+                    &mut input,
+                )
+                .unwrap();
         }
 
-        deframer
-            .coalesce(&mut input[..])
-            .unwrap();
-
         for _ in 0..4 {
-            let span = deframer.complete_span().unwrap();
-            let msg = deframer.message(span, &input[..]);
+            let span = deframer
+                .complete_span(&input)
+                .unwrap()
+                .unwrap();
+            let record = deframer.record(span, &input[..]);
             assert!(matches!(
-                msg,
-                EncodedMessage {
+                record,
+                Record {
                     typ: ContentType::Handshake,
                     ..
                 }
@@ -585,11 +635,14 @@ mod tests {
             assert_eq!(deframer.discard, 0);
         }
 
-        let span = deframer.complete_span().unwrap();
-        let msg = deframer.message(span, &input[..]);
+        let span = deframer
+            .complete_span(&input)
+            .unwrap()
+            .unwrap();
+        let record = deframer.record(span, &input[..]);
         assert!(matches!(
-            msg,
-            EncodedMessage {
+            record,
+            Record {
                 typ: ContentType::Handshake,
                 ..
             }
@@ -636,41 +689,41 @@ mod tests {
     }
 
     #[test]
-    fn iterate_one_message() {
+    fn iterate_one_record() {
         let mut buffer = [0x17, 0x03, 0x03, 0x00, 0x01, 0x00];
         let mut deframer = Deframer::default();
 
-        let Deframed { message, bounds } = deframer
+        let Deframed { record, bounds } = deframer
             .deframe(&mut buffer)
             .unwrap()
             .unwrap();
 
-        assert_eq!(message.typ, ContentType::ApplicationData);
+        assert_eq!(record.typ, ContentType::ApplicationData);
         assert_eq!(bounds.end, 6);
         assert!(deframer.deframe(&mut buffer).is_none());
     }
 
     #[test]
-    fn iterate_two_messages() {
+    fn iterate_two_records() {
         let mut buffer = [
             0x16, 0x03, 0x03, 0x00, 0x01, 0x00, 0x17, 0x03, 0x03, 0x00, 0x01, 0x00,
         ];
         let mut deframer = Deframer::default();
 
-        let Deframed { message, bounds } = deframer
+        let Deframed { record, bounds } = deframer
             .deframe(&mut buffer)
             .unwrap()
             .unwrap();
 
-        assert_eq!(message.typ, ContentType::Handshake);
+        assert_eq!(record.typ, ContentType::Handshake);
         assert_eq!(bounds.end, 6);
 
-        let Deframed { message, bounds } = deframer
+        let Deframed { record, bounds } = deframer
             .deframe(&mut buffer)
             .unwrap()
             .unwrap();
 
-        assert_eq!(message.typ, ContentType::ApplicationData);
+        assert_eq!(record.typ, ContentType::ApplicationData);
         assert_eq!(bounds.end, 12);
         assert!(deframer.deframe(&mut buffer).is_none());
     }
@@ -700,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn iterator_excess_message_length_rejected() {
+    fn iterator_excess_record_length_rejected() {
         let mut buffer = include_bytes!("../../testdata/deframer-invalid-length.bin").to_vec();
         let mut deframer = Deframer::default();
         let result = deframer.deframe(&mut buffer).unwrap();
@@ -711,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn iterator_zero_message_length_rejected() {
+    fn iterator_zero_record_length_rejected() {
         let mut buffer = include_bytes!("../../testdata/deframer-invalid-empty.bin").to_vec();
         let mut deframer = Deframer::default();
         let result = deframer.deframe(&mut buffer).unwrap();
@@ -722,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn iterator_over_many_messages() {
+    fn iterator_over_many_records() {
         let client_hello = include_bytes!("../../testdata/deframer-test.1.bin");
         let mut buffer = Vec::with_capacity(3 * client_hello.len());
         buffer.extend(client_hello);
@@ -733,13 +786,22 @@ mod tests {
         let mut end = 0;
 
         while let Some(result) = deframer.deframe(&mut buffer) {
-            let Deframed { message, bounds } = result.unwrap();
-            assert_eq!(ContentType::Handshake, message.typ);
+            let Deframed { record, bounds } = result.unwrap();
+            assert_eq!(ContentType::Handshake, record.typ);
             count += 1;
             end = bounds.end;
         }
 
         assert_eq!(count, 3);
         assert_eq!(client_hello.len() * 3, end);
+    }
+
+    fn add_bytes(
+        deframer: &mut Deframer,
+        range: Range<usize>,
+        within: &mut [u8],
+    ) -> Result<(), InvalidMessage> {
+        deframer.processed = range.end;
+        deframer.input_message(ProtocolVersion::TLSv1_3, range, within)
     }
 }

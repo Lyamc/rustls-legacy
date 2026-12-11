@@ -20,31 +20,43 @@ use alloc::sync::Arc;
 use core::time::Duration;
 
 use pki_types::{FipsStatus, PrivateKeyDer};
-use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{
-    CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SignatureScheme, SigningKey,
-    TicketProducer, TicketerFactory, WebPkiSupportedAlgorithms,
+    CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SigningKey, TicketProducer,
+    TicketerFactory,
 };
 use rustls::error::Error;
 #[cfg(feature = "std")]
 use rustls::ticketer::TicketRotator;
-use rustls::{Tls12CipherSuite, Tls13CipherSuite};
+use zeroize::Zeroizing;
 
 /// Using software keys for authentication.
 pub mod sign;
 use sign::{EcdsaSigner, Ed25519Signer, RsaSigningKey};
 
 pub(crate) mod hash;
+
 pub(crate) mod hmac;
+
 pub(crate) mod kx;
+pub use kx::{ALL_KX_GROUPS, DEFAULT_KX_GROUPS};
+
 pub(crate) mod quic;
+
 #[cfg(feature = "std")]
 pub(crate) mod ticketer;
 #[cfg(feature = "std")]
 use ticketer::AeadTicketer;
+
 pub(crate) mod tls12;
+#[cfg(feature = "legacy-tls12")]
+pub use tls12::LEGACY_TLS12_CIPHER_SUITES;
+pub use tls12::{ALL_TLS12_CIPHER_SUITES, DEFAULT_TLS12_CIPHER_SUITES};
+
 pub(crate) mod tls13;
+pub use tls13::{ALL_TLS13_CIPHER_SUITES, DEFAULT_TLS13_CIPHER_SUITES};
+
 mod verify;
+use verify::SUPPORTED_SIG_ALGS;
 pub use verify::{
     ALL_VERIFICATION_ALGS, ECDSA_P256_SHA256, ECDSA_P256_SHA384, ECDSA_P384_SHA256,
     ECDSA_P384_SHA384, ED25519, RSA_PKCS1_2048_8192_SHA256,
@@ -68,6 +80,19 @@ pub const DEFAULT_PROVIDER: CryptoProvider = CryptoProvider {
     ticketer_factory: &Ring,
 };
 
+/// TLS 1.2-only provider with **legacy static-RSA + CBC** suites only.
+///
+/// Requires the `legacy-tls12` feature. For dedicated listeners that must speak
+/// to older embedded clients. Do not use for general-purpose internet TLS.
+#[cfg(feature = "legacy-tls12")]
+pub fn legacy_tls12_provider() -> CryptoProvider {
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Borrowed(LEGACY_TLS12_CIPHER_SUITES),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..DEFAULT_PROVIDER
+    }
+}
+
 /// The default `CryptoProvider` backed by *ring* that only supports TLS1.3.
 pub const DEFAULT_TLS13_PROVIDER: CryptoProvider = CryptoProvider {
     tls12_cipher_suites: Cow::Borrowed(&[]),
@@ -81,19 +106,6 @@ pub const DEFAULT_TLS12_PROVIDER: CryptoProvider = CryptoProvider {
     tls13_cipher_suites: Cow::Borrowed(&[]),
     ..DEFAULT_PROVIDER
 };
-
-/// TLS 1.2-only provider with **legacy static-RSA + CBC** suites only.
-///
-/// Requires the `legacy-tls12` feature. For dedicated listeners that must speak
-/// to older embedded clients. Do not use for general-purpose internet TLS.
-#[cfg(feature = "legacy-tls12")]
-pub fn legacy_tls12_provider() -> CryptoProvider {
-    CryptoProvider {
-        tls12_cipher_suites: Cow::Borrowed(LEGACY_TLS12_CIPHER_SUITES),
-        tls13_cipher_suites: Cow::Borrowed(&[]),
-        ..DEFAULT_PROVIDER
-    }
-}
 
 /// Default crypto provider.
 #[derive(Debug)]
@@ -113,16 +125,17 @@ impl KeyProvider for Ring {
         &self,
         key_der: PrivateKeyDer<'static>,
     ) -> Result<Box<dyn SigningKey>, Error> {
-        if let Ok(rsa) = RsaSigningKey::try_from(&key_der) {
+        let key_der = Zeroizing::new(key_der);
+        if let Ok(rsa) = RsaSigningKey::try_from(&*key_der) {
             return Ok(Box::new(rsa));
         }
 
-        if let Ok(ecdsa) = EcdsaSigner::try_from(&key_der) {
+        if let Ok(ecdsa) = EcdsaSigner::try_from(&*key_der) {
             return Ok(Box::new(ecdsa));
         }
 
-        if let PrivateKeyDer::Pkcs8(pkcs8) = key_der {
-            if let Ok(eddsa) = Ed25519Signer::try_from(&pkcs8) {
+        if let PrivateKeyDer::Pkcs8(pkcs8) = &*key_der {
+            if let Ok(eddsa) = Ed25519Signer::try_from(pkcs8) {
                 return Ok(Box::new(eddsa));
             }
         }
@@ -161,50 +174,6 @@ impl TicketerFactory for Ring {
     }
 }
 
-/// The TLS1.2 cipher suite configuration that an application should use by default.
-///
-/// This will be [`ALL_TLS12_CIPHER_SUITES`] sans any supported cipher suites that
-/// shouldn't be enabled by most applications.
-pub static DEFAULT_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = ALL_TLS12_CIPHER_SUITES;
-
-/// A list of all the TLS1.2 cipher suites supported by the rustls *ring* provider.
-///
-/// Does **not** include legacy static-RSA/CBC suites; see [`LEGACY_TLS12_CIPHER_SUITES`].
-pub static ALL_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
-    tls12::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-    tls12::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-    tls12::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-    tls12::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-    tls12::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-    tls12::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-];
-
-/// Legacy TLS 1.2 static-RSA + CBC suites (`legacy-tls12` feature).
-///
-/// **Not secure by modern standards** (no forward secrecy; CBC). Use only on
-/// dedicated listeners for older embedded clients. Prefer combining with
-/// modern suites only if you intentionally allow negotiation either way.
-#[cfg(feature = "legacy-tls12")]
-pub static LEGACY_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
-    tls12::TLS_RSA_WITH_AES_256_CBC_SHA256,
-    tls12::TLS_RSA_WITH_AES_128_CBC_SHA256,
-    tls12::TLS_RSA_WITH_AES_256_CBC_SHA,
-    tls12::TLS_RSA_WITH_AES_128_CBC_SHA,
-];
-
-/// The TLS1.3 cipher suite configuration that an application should use by default.
-///
-/// This will be [`ALL_TLS13_CIPHER_SUITES`] sans any supported cipher suites that
-/// shouldn't be enabled by most applications.
-pub static DEFAULT_TLS13_CIPHER_SUITES: &[&Tls13CipherSuite] = ALL_TLS13_CIPHER_SUITES;
-
-/// A list of all the TLS1.3 cipher suites supported by the rustls *ring* provider.
-pub static ALL_TLS13_CIPHER_SUITES: &[&Tls13CipherSuite] = &[
-    tls13::TLS13_AES_128_GCM_SHA256,
-    tls13::TLS13_AES_256_GCM_SHA384,
-    tls13::TLS13_CHACHA20_POLY1305_SHA256,
-];
-
 /// All defined cipher suites supported by *ring* appear in this module.
 pub mod cipher_suite {
     pub use super::tls12::{
@@ -214,73 +183,13 @@ pub mod cipher_suite {
     };
     #[cfg(feature = "legacy-tls12")]
     pub use super::tls12::{
-        TLS_RSA_WITH_AES_128_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA256, TLS_RSA_WITH_AES_256_CBC_SHA,
-        TLS_RSA_WITH_AES_256_CBC_SHA256,
+        TLS_RSA_WITH_AES_128_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA256,
+        TLS_RSA_WITH_AES_256_CBC_SHA, TLS_RSA_WITH_AES_256_CBC_SHA256,
     };
     pub use super::tls13::{
         TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
     };
 }
-
-/// A `WebPkiSupportedAlgorithms` value that reflects webpki's capabilities when
-/// compiled against *ring*.
-static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = match WebPkiSupportedAlgorithms::new(
-    &[
-        ECDSA_P256_SHA256,
-        ECDSA_P256_SHA384,
-        ECDSA_P384_SHA256,
-        ECDSA_P384_SHA384,
-        ED25519,
-        RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-        RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-        RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-        RSA_PKCS1_2048_8192_SHA256,
-        RSA_PKCS1_2048_8192_SHA384,
-        RSA_PKCS1_2048_8192_SHA512,
-        RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
-        RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-        RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
-    ],
-    &[
-        // Note: for TLS1.2 the curve is not fixed by SignatureScheme. For TLS1.3 it is.
-        (
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            &[ECDSA_P384_SHA384, ECDSA_P256_SHA384],
-        ),
-        (
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            &[ECDSA_P256_SHA256, ECDSA_P384_SHA256],
-        ),
-        (SignatureScheme::ED25519, &[ED25519]),
-        (
-            SignatureScheme::RSA_PSS_SHA512,
-            &[RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PSS_SHA384,
-            &[RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PSS_SHA256,
-            &[RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA512,
-            &[RSA_PKCS1_2048_8192_SHA512],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA384,
-            &[RSA_PKCS1_2048_8192_SHA384],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA256,
-            &[RSA_PKCS1_2048_8192_SHA256],
-        ),
-    ],
-) {
-    Ok(algs) => algs,
-    Err(_) => panic!("bad WebPkiSupportedAlgorithms"),
-};
 
 /// All defined key exchange groups supported by *ring* appear in this module.
 ///
@@ -289,13 +198,6 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = match WebPkiSupportedAlgo
 pub mod kx_group {
     pub use super::kx::{SECP256R1, SECP384R1, X25519};
 }
-
-/// A list of the default key exchange groups supported by this provider.
-pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = ALL_KX_GROUPS;
-
-/// A list of all the key exchange groups supported by this provider.
-pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] =
-    &[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
 
 /// Compatibility shims between ring 0.16.x and 0.17.x API
 mod ring_shim {

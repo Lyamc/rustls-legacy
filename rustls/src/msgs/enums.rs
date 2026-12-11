@@ -60,7 +60,7 @@ enum_builder! {
         ClientCertificateType => 0x0013,
         ServerCertificateType => 0x0014,
         Padding => 0x0015,
-        ExtendedMasterSecret => 0x0017,
+        ExtendedMainSecret => 0x0017,
         CompressCertificate => 0x001b,
         SessionTicket => 0x0023,
         PreSharedKey => 0x0029,
@@ -79,8 +79,8 @@ enum_builder! {
         NextProtocolNegotiation => 0x3374,
         ChannelId => 0x754f,
         RenegotiationInfo => 0xff01,
-        EncryptedClientHello => 0xfe0d, // https://datatracker.ietf.org/doc/html/rfc9849#section-11.1
-        EncryptedClientHelloOuterExtensions => 0xfd00, // https://datatracker.ietf.org/doc/html/rfc9849#section-5.1
+        EncryptedClientHello => 0xfe0d, // https://www.rfc-editor.org/info/rfc9849#section-11.1
+        EncryptedClientHelloOuterExtensions => 0xfd00, // https://www.rfc-editor.org/info/rfc9849#section-5.1
     }
 }
 
@@ -92,8 +92,8 @@ impl ExtensionType {
     /// sometimes (e.g. server name, cert compression methods), but not always, SHOULD NOT be
     /// compressed.
     ///
-    /// See [RFC 9849 §5](https://datatracker.ietf.org/doc/html/rfc9849#section-5)
-    /// and [RFC 9849 §10.5](https://datatracker.ietf.org/doc/html/rfc9849#section-10.5)
+    /// See [RFC 9849 §5](https://www.rfc-editor.org/info/rfc9849#section-5)
+    /// and [RFC 9849 §10.5](https://www.rfc-editor.org/info/rfc9849#section-10.5)
     /// for more information.
     pub(crate) fn ech_compress(&self) -> bool {
         // We match which extensions we will compress with BoringSSL and Go's stdlib.
@@ -110,6 +110,27 @@ impl ExtensionType {
                 | Self::PSKKeyExchangeModes
         )
     }
+
+    /// Returns true if this is a recognized extension type.
+    ///
+    /// rustls does not necessarily process every recognized extension
+    /// type, but it can distinguish these from unrecognized values,
+    /// which must be ignored wherever they appear.
+    pub(crate) fn is_recognized(&self) -> bool {
+        ExtensionTypeName::try_from(*self).is_ok()
+    }
+
+    /// Extensions specified only for TLS 1.3 that we may offer alongside TLS 1.2.
+    ///
+    /// `supported_versions` is checked separately.
+    pub(crate) const TLS13_ONLY: &'static [Self] = &[
+        Self::PreSharedKey,
+        Self::EarlyData,
+        Self::Cookie,
+        Self::PSKKeyExchangeModes,
+        Self::CertificateAuthorities,
+        Self::KeyShare,
+    ];
 }
 
 enum_builder! {
@@ -179,7 +200,7 @@ enum_builder! {
     ///
     /// Specified in [RFC 9849 Section 4].
     ///
-    /// [RFC 9849 Section 4]: <https://datatracker.ietf.org/doc/html/rfc9849#section-4>
+    /// [RFC 9849 Section 4]: <https://www.rfc-editor.org/info/rfc9849#section-4>
     pub struct EchVersion(pub u16);
 
     enum EchVersionName {
@@ -267,12 +288,12 @@ pub(crate) mod tests {
     }
 
     fn get8<T: for<'a> Codec<'a>>(enum_value: &T) -> u8 {
-        let enc = enum_value.get_encoding();
+        let enc = enum_value.encoding();
         u8::from_be_bytes(enc.try_into().unwrap())
     }
 
     fn get16<T: for<'a> Codec<'a>>(enum_value: &T) -> u16 {
-        let enc = enum_value.get_encoding();
+        let enc = enum_value.encoding();
         u16::from_be_bytes(enc.try_into().unwrap())
     }
 }

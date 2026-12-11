@@ -72,7 +72,7 @@ Make sure to disclose any use of AI assistance upfront.
 We'll then:
 
 - Prepare a fix and regression tests.
-- Backport the fix and make a patch release for most recent release.
+- Backport the fix and make a patch release for the most recent release.
 - Submit an advisory to [rustsec/advisory-db](https://github.com/RustSec/advisory-db).
 - Refer to the advisory on the main README.md and release notes.
 
@@ -130,9 +130,9 @@ Mitigations:
   compute for this effort.  Fuzzing is performed with a mock provider of cryptography, which is intended to make
   both pre-auth and post-auth code paths reachable to the fuzzer (at the cost of fuzzing not covering the actual
   cryptography implementations).
-- We have [studied and explained](https://rustls.dev/docs/manual/_01_impl_vulnerabilities/index.html#a-review-of-tls-implementation-vulnerabilities)
+- We have [studied and explained](https://rustls.dev/docs/rustls/manual/_01_impl_vulnerabilities/index.html#a-review-of-tls-implementation-vulnerabilities)
   issues encountered in other TLS implementations and discuss further mitigations there.
-- We implement the TLS 1.3 downgrade sentinel (a [standard and required protocol feature](https://datatracker.ietf.org/doc/html/rfc8446#section-4.1.3)
+- We implement the TLS 1.3 downgrade sentinel (a [standard and required protocol feature](https://www.rfc-editor.org/info/rfc9846#section-4.2.3-8)
   which limits downgrade from TLS 1.3).
 
 ### Boundary: cryptography provider

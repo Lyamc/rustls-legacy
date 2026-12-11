@@ -1,5 +1,6 @@
 //! The library's source of time.
 
+use core::any::Any;
 use core::fmt::Debug;
 
 use pki_types::UnixTime;
@@ -8,7 +9,7 @@ use pki_types::UnixTime;
 ///
 /// This is used to, for example, check if a certificate has expired during
 /// certificate validation, or to check the age of a ticket.
-pub trait TimeProvider: Debug + Send + Sync {
+pub trait TimeProvider: Debug + Send + Sync + Any {
     /// Returns the current wall time.
     ///
     /// This is not required to be monotonic.
@@ -18,10 +19,12 @@ pub trait TimeProvider: Debug + Send + Sync {
 }
 
 /// Default `TimeProvider` implementation that uses `std`
+#[cfg(feature = "std")]
 #[expect(clippy::exhaustive_structs)]
 #[derive(Debug)]
 pub struct DefaultTimeProvider;
 
+#[cfg(feature = "std")]
 impl TimeProvider for DefaultTimeProvider {
     fn current_time(&self) -> Option<UnixTime> {
         Some(UnixTime::now())

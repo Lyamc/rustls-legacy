@@ -17,7 +17,6 @@ use crate::enums::{
     ApplicationProtocol, CertificateCompressionAlgorithm, CertificateType, ProtocolVersion,
 };
 use crate::error::InvalidMessage;
-use crate::log::warn;
 use crate::msgs::codec::{
     CERTIFICATE_MAX_SIZE_LIMIT, Codec, LengthPrefixedBuffer, ListLength, MaybeEmpty, NonEmpty,
     Reader, SizedPayload, TlsListElement, TlsListIter, U24, hex,
@@ -27,6 +26,7 @@ use crate::msgs::enums::{
     ExtensionType,
 };
 use crate::sync::Arc;
+use crate::tracing::warn;
 use crate::verify::{DigitallySignedStruct, DistinguishedName};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -177,28 +177,28 @@ impl Default for SupportedEcPointFormats {
     }
 }
 
-/// RFC8422: `ECPointFormat ec_point_format_list<1..2^8-1>`
+/// RFC 8422: `ECPointFormat ec_point_format_list<1..2^8-1>`
 impl TlsListElement for ECPointFormat {
     const SIZE_LEN: ListLength = ListLength::NonZeroU8 {
         empty_error: InvalidMessage::IllegalEmptyList("ECPointFormats"),
     };
 }
 
-/// RFC8422: `NamedCurve named_curve_list<2..2^16-1>`
+/// RFC 8422: `NamedCurve named_curve_list<2..2^16-1>`
 impl TlsListElement for NamedGroup {
     const SIZE_LEN: ListLength = ListLength::NonZeroU16 {
         empty_error: InvalidMessage::IllegalEmptyList("NamedGroups"),
     };
 }
 
-/// RFC8446: `SignatureScheme supported_signature_algorithms<2..2^16-2>;`
+/// RFC 9846: `SignatureScheme supported_signature_algorithms<2..2^16-2>;`
 impl TlsListElement for SignatureScheme {
     const SIZE_LEN: ListLength = ListLength::NonZeroU16 {
         empty_error: InvalidMessage::NoSignatureSchemes,
     };
 }
 
-/// RFC7301 encodes a single protocol name as `Vec<ProtocolName>`
+/// RFC 7301 encodes a single protocol name as `Vec<ProtocolName>`
 #[derive(Clone, Debug)]
 pub(crate) struct SingleProtocolName(ApplicationProtocol<'static>);
 
@@ -238,7 +238,7 @@ impl AsRef<ApplicationProtocol<'static>> for SingleProtocolName {
 #[derive(Clone, Debug)]
 pub(crate) struct KeyShareEntry {
     pub(crate) group: NamedGroup,
-    /// RFC8446: `opaque key_exchange<1..2^16-1>;`
+    /// RFC 9846: `opaque key_exchange<1..2^16-1>;`
     pub(crate) payload: SizedPayload<'static, u16, NonEmpty>,
 }
 
@@ -267,7 +267,7 @@ impl Codec<'_> for KeyShareEntry {
 
 // ---
 
-/// RFC8446: `KeyShareEntry client_shares<0..2^16-1>;`
+/// RFC 9846: `KeyShareEntry client_shares<0..2^16-1>;`
 impl TlsListElement for KeyShareEntry {
     const SIZE_LEN: ListLength = ListLength::U16;
 }
@@ -278,7 +278,7 @@ impl TlsListElement for KeyShareEntry {
 /// This is documented as a preference-order vector, but we (as a server)
 /// ignore the preference of the client.
 ///
-/// RFC8446: `ProtocolVersion versions<2..254>;`
+/// RFC 9846: `ProtocolVersion versions<2..254>;`
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SupportedProtocolVersions {
     pub(crate) tls13: bool,
@@ -335,7 +335,7 @@ impl TlsListElement for ProtocolVersion {
     };
 }
 
-/// RFC7250: `CertificateType client_certificate_types<1..2^8-1>;`
+/// RFC 7250: `CertificateType client_certificate_types<1..2^8-1>;`
 ///
 /// Ditto `CertificateType server_certificate_types<1..2^8-1>;`
 impl TlsListElement for CertificateType {
@@ -344,7 +344,7 @@ impl TlsListElement for CertificateType {
     };
 }
 
-/// RFC8879: `CertificateCompressionAlgorithm algorithms<2..2^8-2>;`
+/// RFC 8879: `CertificateCompressionAlgorithm algorithms<2..2^8-2>;`
 impl TlsListElement for CertificateCompressionAlgorithm {
     const SIZE_LEN: ListLength = ListLength::NonZeroU8 {
         empty_error: InvalidMessage::IllegalEmptyList("CertificateCompressionAlgorithms"),
@@ -380,7 +380,7 @@ impl ClientExtensionsInput {
 
 #[derive(Clone)]
 pub(crate) enum TransportParameters {
-    /// QUIC transport parameters (RFC9001)
+    /// QUIC transport parameters (RFC 9001)
     Quic(Payload<'static>),
 }
 
@@ -390,14 +390,14 @@ pub(crate) struct ServerExtensionsInput {
     pub(crate) transport_parameters: Option<TransportParameters>,
 }
 
-/// RFC8446: `CipherSuite cipher_suites<2..2^16-2>;`
+/// RFC 9846: `CipherSuite cipher_suites<2..2^16-2>;`
 impl TlsListElement for CipherSuite {
     const SIZE_LEN: ListLength = ListLength::NonZeroU16 {
         empty_error: InvalidMessage::IllegalEmptyList("CipherSuites"),
     };
 }
 
-/// RFC5246: `CompressionMethod compression_methods<1..2^8-1>;`
+/// RFC 5246: `CompressionMethod compression_methods<1..2^8-1>;`
 impl TlsListElement for Compression {
     const SIZE_LEN: ListLength = ListLength::NonZeroU8 {
         empty_error: InvalidMessage::IllegalEmptyList("Compressions"),
@@ -530,7 +530,7 @@ impl HelloRetryRequest {
             // must have its payload replaced by 8 zero bytes.
             //
             // See RFC 9849 7.2.1:
-            // <https://datatracker.ietf.org/doc/html/rfc9849#name-sending-helloretryrequest>
+            // <https://www.rfc-editor.org/info/rfc9849#name-sending-helloretryrequest>
             Encoding::EchConfirmation
                 if self
                     .extensions
@@ -760,12 +760,18 @@ impl<'a> CertificatePayloadTls13<'a> {
                 .collect(),
         )
     }
+
+    pub(super) const TYPICAL_LEN: usize = 2048;
 }
 
 impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         self.context.encode(bytes);
         self.entries.encode(bytes);
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(Self::TYPICAL_LEN)
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
@@ -813,12 +819,11 @@ impl Codec<'_> for EcParameters {
     }
 }
 
-pub(crate) trait KxDecode<'a>: fmt::Debug + Sized {
+pub(crate) trait KxDecode<'a>: Sized {
     /// Decode a key exchange message given the key_exchange `algo`
     fn decode(r: &mut Reader<'a>, algo: KeyExchangeAlgorithm) -> Result<Self, InvalidMessage>;
 }
 
-#[derive(Debug)]
 pub(crate) enum ClientKeyExchangeParams {
     Ecdh(ClientEcdhParams),
     Dh(ClientDhParams),
@@ -872,9 +877,8 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct ClientEcdhParams {
-    /// RFC4492: `opaque point <1..2^8-1>;`
+    /// RFC 4492: `opaque point <1..2^8-1>;`
     pub(crate) public: SizedPayload<'static, u8, NonEmpty>,
 }
 
@@ -891,7 +895,7 @@ impl Codec<'_> for ClientEcdhParams {
 
 #[derive(Debug)]
 pub(crate) struct ClientDhParams {
-    /// RFC5246: `opaque dh_Yc<1..2^16-1>;`
+    /// RFC 5246: `opaque dh_Yc<1..2^16-1>;`
     pub(crate) public: SizedPayload<'static, u16, NonEmpty>,
 }
 
@@ -910,7 +914,7 @@ impl Codec<'_> for ClientDhParams {
 #[derive(Debug)]
 pub(crate) struct ServerEcdhParams {
     pub(crate) curve_params: EcParameters,
-    /// RFC4492: `opaque point <1..2^8-1>;`
+    /// RFC 4492: `opaque point <1..2^8-1>;`
     pub(crate) public: SizedPayload<'static, u8, NonEmpty>,
 }
 
@@ -945,11 +949,11 @@ impl Codec<'_> for ServerEcdhParams {
 
 #[derive(Debug)]
 pub(crate) struct ServerDhParams {
-    /// RFC5246: `opaque dh_p<1..2^16-1>;`
+    /// RFC 5246: `opaque dh_p<1..2^16-1>;`
     pub(crate) dh_p: SizedPayload<'static, u16, NonEmpty>,
-    /// RFC5246: `opaque dh_g<1..2^16-1>;`
+    /// RFC 5246: `opaque dh_g<1..2^16-1>;`
     pub(crate) dh_g: SizedPayload<'static, u16, NonEmpty>,
-    /// RFC5246: `opaque dh_Ys<1..2^16-1>;`
+    /// RFC 5246: `opaque dh_Ys<1..2^16-1>;`
     pub(crate) dh_ys: SizedPayload<'static, u16, NonEmpty>,
 }
 
@@ -1091,7 +1095,7 @@ impl ServerKeyExchangePayload {
     }
 }
 
-/// RFC5246: `ClientCertificateType certificate_types<1..2^8-1>;`
+/// RFC 5246: `ClientCertificateType certificate_types<1..2^8-1>;`
 impl TlsListElement for ClientCertificateType {
     const SIZE_LEN: ListLength = ListLength::NonZeroU8 {
         empty_error: InvalidMessage::IllegalEmptyList("ClientCertificateTypes"),
@@ -1143,6 +1147,23 @@ extension_struct! {
     }
 }
 
+impl CertificateRequestExtensions {
+    /// Recognized but unprocessed extensions specified for CertificateRequest.
+    ///
+    /// rustls does not process these, and they are ignored if received in a
+    /// CertificateRequest message.
+    ///
+    /// See RFC 9846 section 4.3 Table 1, plus `signed_certificate_timestamp` per
+    /// its IANA "TLS 1.3" registry entry (carried over from RFC 9846 section 4.3).
+    pub(super) const UNPROCESSED: &'static [ExtensionType] = &[
+        ExtensionType::ServerName,
+        ExtensionType::StatusRequest,
+        ExtensionType::SCT,
+        ExtensionType::OIDFilters,
+        ExtensionType::SignatureAlgorithmsCert,
+    ];
+}
+
 impl Codec<'_> for CertificateRequestExtensions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let extensions = LengthPrefixedBuffer::new(ListLength::U16, bytes);
@@ -1161,7 +1182,9 @@ impl Codec<'_> for CertificateRequestExtensions {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+            out.read_one(&mut sub, |unknown| {
+                checker.check_unprocessed(unknown, Self::UNPROCESSED)
+            })?;
         }
 
         if out
@@ -1171,6 +1194,10 @@ impl Codec<'_> for CertificateRequestExtensions {
             .unwrap_or_default()
         {
             return Err(InvalidMessage::NoSignatureSchemes);
+        }
+
+        if let Some([]) = out.authority_names.as_deref() {
+            return Err(InvalidMessage::IllegalEmptyCertificateAuthoritiesExtension);
         }
 
         Ok(out)
@@ -1217,6 +1244,9 @@ impl NewSessionTicketPayload {
             ticket: Arc::new(SizedPayload::from(Payload::new(ticket))),
         }
     }
+
+    /// The largest TLS 1.2 ticket rustls will issue or accept.
+    pub(crate) const MAX_TICKET_LEN: usize = 24_576;
 }
 
 impl Codec<'_> for NewSessionTicketPayload {
@@ -1259,12 +1289,21 @@ impl Codec<'_> for NewSessionTicketExtensions {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+            // `read_one` processes `early_data`, the only extension
+            // specified for NewSessionTicket, and calls this closure for
+            // other types. Every specified type is processed, so the
+            // permitted list is empty.
+            out.read_one(&mut sub, |unknown| checker.check_unprocessed(unknown, &[]))?;
         }
 
         Ok(out)
     }
 }
+
+/// The longest lifetime a session ticket may have.
+///
+/// See [RFC 9846 section 4.7.1](https://www.rfc-editor.org/info/rfc9846#section-4.7.1).
+pub(crate) const MAX_TICKET_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug)]
 pub(crate) struct NewSessionTicketPayloadTls13 {
@@ -1278,13 +1317,21 @@ pub(crate) struct NewSessionTicketPayloadTls13 {
 impl NewSessionTicketPayloadTls13 {
     pub(crate) fn new(lifetime: Duration, age_add: u32, nonce: [u8; 32], ticket: Vec<u8>) -> Self {
         Self {
-            lifetime,
+            lifetime: Ord::min(lifetime, MAX_TICKET_LIFETIME),
             age_add,
             nonce: nonce.to_vec().into(),
             ticket: Arc::new(SizedPayload::from(Payload::new(ticket))),
             extensions: NewSessionTicketExtensions::default(),
         }
     }
+
+    /// The largest TLS 1.3 ticket rustls will issue or accept.
+    ///
+    /// Due to protocol limitations it is not possible to support tickets that use the
+    /// whole of their 16-bit length field.
+    ///
+    /// This value accommodates an inner ticket for ECH, plus an outer GREASE equivalent.
+    pub(crate) const MAX_TICKET_LEN: usize = 24_576;
 }
 
 impl Codec<'_> for NewSessionTicketPayloadTls13 {
@@ -1300,7 +1347,7 @@ impl Codec<'_> for NewSessionTicketPayloadTls13 {
         let lifetime = Duration::from_secs(u32::read(r)? as u64);
         let age_add = u32::read(r)?;
         let nonce = SizedPayload::read(r)?.into_owned();
-        // nb. RFC8446: `opaque ticket<1..2^16-1>;`
+        // nb. RFC 9846: `opaque ticket<1..2^16-1>;`
         let ticket = Arc::new(match SizedPayload::<u16, NonEmpty>::read(r) {
             Err(InvalidMessage::IllegalEmptyList(_)) => Err(InvalidMessage::EmptyTicketValue),
             Err(err) => Err(err),
@@ -1318,7 +1365,7 @@ impl Codec<'_> for NewSessionTicketPayloadTls13 {
     }
 }
 
-// -- RFC6066 certificate status types
+// -- RFC 6066 certificate status types
 
 /// Only supports OCSP
 #[derive(Clone, Debug)]
@@ -1363,7 +1410,7 @@ impl<'a> CertificateStatus<'a> {
     }
 }
 
-// -- RFC8879 compressed certificates
+// -- RFC 8879 compressed certificates
 
 #[derive(Debug)]
 pub(crate) struct CompressedCertificatePayload<'a> {
@@ -1411,7 +1458,7 @@ impl CompressedCertificatePayload<'_> {
 /// In some cases a handshake message may be encoded differently depending on the purpose
 /// the encoded message is being used for.
 pub(crate) enum Encoding {
-    /// Standard RFC 8446 encoding.
+    /// Standard RFC 9846 encoding.
     Standard,
     /// Encoding for ECH confirmation for HRR.
     EchConfirmation,
@@ -1419,8 +1466,8 @@ pub(crate) enum Encoding {
     EchInnerHello { to_compress: Vec<ExtensionType> },
 }
 
-pub(super) fn has_duplicates<I: IntoIterator<Item = E>, E: Into<T>, T: Eq + Ord>(iter: I) -> bool {
-    let mut seen = BTreeSet::new();
+pub(super) fn has_duplicates<I: IntoIterator<Item = E>, E: Into<u16>>(iter: I) -> bool {
+    let mut seen = InlineSet::default();
 
     for x in iter {
         if !seen.insert(x.into()) {
@@ -1431,11 +1478,34 @@ pub(super) fn has_duplicates<I: IntoIterator<Item = E>, E: Into<T>, T: Eq + Ord>
     false
 }
 
-pub(super) struct DuplicateExtensionChecker(pub(super) BTreeSet<u16>);
+pub(super) struct DuplicateExtensionChecker(InlineSet);
 
 impl DuplicateExtensionChecker {
     pub(super) fn new() -> Self {
-        Self(BTreeSet::new())
+        Self(InlineSet::default())
+    }
+
+    pub(super) fn into_btreeset(self) -> BTreeSet<u16> {
+        self.0.into()
+    }
+
+    /// Check an unmodelled extension of type `typ` is appropriate for the message.
+    ///
+    /// A message must reject recognized extension types not specified for it
+    /// (RFC 9846 section 4.3).
+    ///
+    /// `permitted` lists the types that are specified for the message but
+    /// not processed by rustls. These, and unrecognized types, are ignored
+    /// (subject to the usual duplicate check).
+    pub(super) fn check_unprocessed(
+        &mut self,
+        typ: ExtensionType,
+        permitted: &[ExtensionType],
+    ) -> Result<(), InvalidMessage> {
+        match typ.is_recognized() && !permitted.contains(&typ) {
+            true => Err(InvalidMessage::MisplacedExtension(u16::from(typ))),
+            false => self.check(typ),
+        }
     }
 
     pub(super) fn check(&mut self, typ: ExtensionType) -> Result<(), InvalidMessage> {
@@ -1444,5 +1514,71 @@ impl DuplicateExtensionChecker {
             true => Ok(()),
             false => Err(InvalidMessage::DuplicateExtension(u)),
         }
+    }
+}
+
+enum InlineSet {
+    Small { slots: [u16; 8], used: usize },
+    Large(BTreeSet<u16>),
+}
+
+impl InlineSet {
+    fn insert(&mut self, value: u16) -> bool {
+        let (slots, used) = match self {
+            Self::Small { slots, used } => (slots, used),
+            Self::Large(btree) => return btree.insert(value),
+        };
+
+        if slots[..*used].contains(&value) {
+            return false;
+        }
+
+        if *used == slots.len() {
+            let mut upgraded = BTreeSet::from_iter(slots[..*used].iter().copied());
+            upgraded.insert(value);
+            *self = Self::Large(upgraded);
+        } else {
+            slots[*used] = value;
+            *used += 1;
+        }
+        true
+    }
+}
+
+impl From<InlineSet> for BTreeSet<u16> {
+    fn from(value: InlineSet) -> Self {
+        match value {
+            InlineSet::Small { slots, used } => Self::from_iter(slots[..used].iter().copied()),
+            InlineSet::Large(btree) => btree,
+        }
+    }
+}
+
+impl Default for InlineSet {
+    fn default() -> Self {
+        Self::Small {
+            slots: [0; 8],
+            used: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checker() {
+        let mut c = InlineSet::default();
+
+        for n in 0..16 {
+            assert!(c.insert(n));
+
+            for e in 0..n {
+                assert!(!c.insert(e));
+            }
+        }
+
+        assert_eq!(BTreeSet::from(c), BTreeSet::from_iter(0..16));
     }
 }

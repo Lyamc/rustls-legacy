@@ -94,14 +94,6 @@ jobs:
         env:
           RUST_BACKTRACE: 1
 
-      - name: cargo build (debug; no-std)
-        run: |
-          cargo check --locked --lib -p rustls $(admin/all-features-except std,brotli rustls)
-          cargo check --locked --lib -p rustls-util
-          cargo check --locked --lib -p rustls-ring --no-default-features
-          cargo check --locked --lib -p rustls-aws-lc-rs --no-default-features --features aws-lc-sys
-          cargo check --locked --lib -p rustls-post-quantum
-
       - name: cargo build (debug; rustls-provider-test)
         run: cargo build --locked -p rustls-provider-test
 
@@ -115,7 +107,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
             rustup target add i686-unknown-linux-gnu
-            cargo build -p rustls --target i686-unknown-linux-gnu
+            cargo build --locked -p rustls --target i686-unknown-linux-gnu
 
   msrv:
     name: MSRV
@@ -143,14 +135,11 @@ jobs:
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          target: x86_64-unknown-none
 
-      - name: cargo build (debug; default features)
+      - name: cargo check (debug; default features)
         run: |
           cargo check --locked -p rustls
           cargo check --locked -p rustls-util
-          cargo check --locked -p rustls-ring
           cargo check --locked -p rustls-aws-lc-rs
           cargo check --locked -p rustls-post-quantum
 
@@ -164,13 +153,12 @@ jobs:
         run: |
           cargo test --locked -p rustls --no-default-features
           cargo test --locked -p rustls-util
-          cargo test --locked -p rustls-ring --no-default-features
           cargo test --locked -p rustls-aws-lc-rs --no-default-features --features aws-lc-sys
           cargo test --locked -p rustls-post-quantum
 
       - name: cargo test (debug; no default features; std)
         run: |
-          cargo test --locked -p rustls-ring --no-default-features --features std
+          cargo test --locked -p rustls --no-default-features --features std
           cargo test --locked -p rustls-aws-lc-rs --no-default-features --features std --features aws-lc-sys
 
       - name: cargo test (release; no run)
@@ -193,12 +181,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "stable"
-
-      - name: Run test suite (ring)
-        working-directory: bogo
-        run: ./runme
-        env:
-          BOGO_SHIM_PROVIDER: ring
 
       - name: Run test suite (aws-lc-rs)
         working-directory: bogo
@@ -251,9 +233,6 @@ jobs:
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Smoke-test benchmark program (ring)
-        run: cargo run -p rustls-bench --profile=bench --locked --features ring -- --multiplier 0.1
-
       - name: Smoke-test benchmark program (aws-lc-rs)
         run: cargo run -p rustls-bench --profile=bench --locked --features aws-lc-rs -- --multiplier 0.1
 
@@ -284,7 +263,6 @@ jobs:
         run: |
             cargo doc --locked --all-features --no-deps --document-private-items --package rustls
             cargo doc --locked --all-features --no-deps --document-private-items --package rustls-util
-            cargo doc --locked --all-features --no-deps --document-private-items --package rustls-ring
             cargo doc --locked --all-features --no-deps --document-private-items --package rustls-aws-lc-rs
             cargo doc --locked --all-features --no-deps --document-private-items --package rustls-post-quantum
         env:
@@ -419,8 +397,8 @@ jobs:
         with:
           persist-credentials: false
 
+      # admin/clippy builds rustls-ci-bench, which needs valgrind headers
       - name: Install valgrind
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y valgrind
 
       - name: Install rust toolchain
@@ -438,8 +416,8 @@ jobs:
         with:
           persist-credentials: false
 
+      # admin/clippy builds rustls-ci-bench, which needs valgrind headers
       - name: Install valgrind
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y valgrind
 
       - name: Install rust toolchain
@@ -448,6 +426,8 @@ jobs:
           components: clippy
       # Do not deny warnings, as nightly clippy sometimes has false negatives.
       - run: ./admin/clippy
+        env:
+          RUSTFLAGS: ""
 
   check-external-types:
     name: Validate external types appearing in public API
@@ -471,10 +451,18 @@ jobs:
         run: cargo check-external-types
 
   openssl-tests:
-    name: Run openssl-tests
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm64-8x
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: openssl-3.5.10
+            name: Run openssl-tests (3.5 LTS)
+          - version: openssl-4.0.1
+            name: Run openssl-tests (4.0.1)
     env:
-      VERSION: openssl-4.0.1
+      VERSION: ${{ matrix.version }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
@@ -488,24 +476,25 @@ jobs:
         uses: actions/cache@v6
         id: cache-openssl
         with:
-          path: ${{ env.VERSION }}
+          path: ${{ env.VERSION }}/built
           key: ${{ runner.os }}-${{ runner.arch }}-${{ env.VERSION }}
 
       - name: Fetch and build ${{ env.VERSION }}
         if: steps.cache-openssl.outputs.cache-hit != 'true'
         run: |
-          wget https://github.com/openssl/openssl/releases/download/$VERSION/$VERSION.tar.gz
-          tar -xzf $VERSION.tar.gz
-          cd $VERSION/
-          ./Configure --prefix=$(pwd)/built/ --libdir=lib
-          make -j$(nproc)
-          make install
+          wget "https://github.com/openssl/openssl/releases/download/$VERSION/$VERSION.tar.gz"
+          tar -xzf "$VERSION.tar.gz"
+          cd "$VERSION"
+          ./Configure --prefix="$PWD/built" --libdir=lib no-tests
+          make -j "$(nproc)"
+          make install_sw
 
       - name: Use ${{ env.VERSION }}
         run: |
-         path=$(pwd)/$VERSION/built/
-         echo "$path/bin" >> $GITHUB_PATH
-         echo "LD_LIBRARY_PATH=$path/lib" >> $GITHUB_ENV
+          openssl_dir="$PWD/$VERSION/built"
+          echo "$openssl_dir/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$openssl_dir/lib" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$openssl_dir" >> "$GITHUB_ENV"
 
       - name: openssl version
         run: openssl version
@@ -520,4 +509,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - uses: EmbarkStudios/cargo-deny-action@v2

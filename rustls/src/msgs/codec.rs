@@ -9,7 +9,10 @@ use zeroize::Zeroize;
 use crate::crypto::cipher::Payload;
 use crate::error::InvalidMessage;
 
-/// An arbitrary, unknown-content, u24-length-prefixed payload
+/// A payload with unknown content.
+///
+/// `L` is how the length is encoded and gives an upper bound.
+/// `C` gives the lower bound.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct SizedPayload<'a, L, C: Cardinality = MaybeEmpty> {
     pub(crate) inner: Payload<'a>,
@@ -214,12 +217,12 @@ impl TlsListElement for SubjectPublicKeyInfoDer<'_> {
 ///
 /// All uses _MUST_ exhaust the iterator, as errors may be delayed
 /// until the last element.
-pub(crate) struct TlsListIter<'a, T: Codec<'a> + TlsListElement + Debug> {
+pub(crate) struct TlsListIter<'a, T: Codec<'a> + TlsListElement> {
     sub: Reader<'a>,
     _t: PhantomData<T>,
 }
 
-impl<'a, T: Codec<'a> + TlsListElement + Debug> TlsListIter<'a, T> {
+impl<'a, T: Codec<'a> + TlsListElement> TlsListIter<'a, T> {
     pub(crate) fn new(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
         let len = T::SIZE_LEN.read(r)?;
         let sub = r.sub(len)?;
@@ -230,7 +233,7 @@ impl<'a, T: Codec<'a> + TlsListElement + Debug> TlsListIter<'a, T> {
     }
 }
 
-impl<'a, T: Codec<'a> + TlsListElement + Debug> Iterator for TlsListIter<'a, T> {
+impl<'a, T: Codec<'a> + TlsListElement> Iterator for TlsListIter<'a, T> {
     type Item = Result<T, InvalidMessage>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -274,7 +277,7 @@ impl<'a> LengthPrefixedBuffer<'a> {
     /// Inserts a dummy length into `buf`, and remembers where it went.
     ///
     /// After this, the body of the length-delimited structure should be appended to `LengthPrefixedBuffer::buf`.
-    /// The length header is corrected in `LengthPrefixedBuffer::drop`.
+    /// The length header is corrected in [`LengthPrefixedBuffer::drop`].
     pub(crate) fn new(size_len: ListLength, buf: &'a mut Vec<u8>) -> Self {
         let len_offset = buf.len();
         buf.extend(match size_len {
@@ -410,54 +413,54 @@ impl Codec<'_> for () {
     }
 }
 
-/// Trait for implementing encoding and decoding functionality
-/// on something.
-pub(crate) trait Codec<'a>: Debug + Sized {
-    /// Function for encoding itself by appending itself to
-    /// the provided vec of bytes.
+/// A type that has a TLS wire encoding.
+pub(crate) trait Codec<'a>: Sized {
+    /// Encode self by appending to `bytes`.
     fn encode(&self, bytes: &mut Vec<u8>);
 
-    /// Function for decoding itself from the provided reader
-    /// will return `Ok` if the decoding was successful or
-    /// `Err(InvalidMessage)` if it was not.
+    /// Decode self from the provided [`Reader`].
     fn read(_: &mut Reader<'a>) -> Result<Self, InvalidMessage>;
 
-    /// Convenience function for encoding the implementation
-    /// into a vec and returning it
-    fn get_encoding(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    /// Convenience function for [`Codec::encode()`] into a vec.
+    fn encoding(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.size_hint().unwrap_or_default());
         self.encode(&mut bytes);
         bytes
     }
 
-    /// Function for wrapping a call to the read function in
-    /// a Reader for the slice of bytes provided
+    /// Starting capacity for the [`Codec::encoding()`] buffer.
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
+
+    /// Convenience function for [`Codec::read()`] from a slice.
     ///
     /// Returns `Err(InvalidMessage::TrailingData(_))` if
-    /// `Self::read` does not read the entirety of `bytes`.
+    /// [`Codec::read()`] does not read the entirety of `bytes`.
     fn read_bytes(bytes: &'a [u8]) -> Result<Self, InvalidMessage> {
         Reader::new(bytes).all("read_bytes", Self::read)
     }
 }
 
-/// Wrapper over a slice of bytes that allows reading chunks from
-/// with the current position state held using a cursor.
+/// Consumes bytes from the front of a borrowed slice.
 ///
-/// A new reader for a sub section of the buffer can be created
-/// using the `sub` function or a section of a certain length can
-/// be obtained using the `take` function
+/// Each read removes the bytes it returns from the front of the slice.
+/// [`Reader::take()`] borrows the next bytes directly, and
+/// [`Reader::sub()`] wraps them in a new [`Reader`].
 pub(crate) struct Reader<'a> {
-    /// The underlying buffer storing the readers content
+    /// The bytes not yet read.
     buffer: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    /// Creates a new Reader of the provided `bytes` slice.
+    /// Creates a new Reader of the provided `buffer` slice.
     pub(crate) fn new(buffer: &'a [u8]) -> Self {
         Self { buffer }
     }
 
-    /// Reads all of `buffer` into a type of `T`, checking for trailing data.
+    /// Reads a `T` using `f`, requiring that it consumes all remaining bytes.
+    ///
+    /// Returns `Err(InvalidMessage::TrailingData(type_name))` if any bytes are left after `f`.
     pub(crate) fn all<T, E: From<InvalidMessage>, F: FnOnce(&mut Self) -> Result<T, E>>(
         &mut self,
         type_name: &'static str,
@@ -470,9 +473,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Attempts to create a new Reader on a sub section of this
-    /// readers bytes by taking a slice of the provided `length`
-    /// will return `Err(InvalidMessage::MessageTooShort)` if there is not enough bytes
+    /// Creates a new [`Reader`] over the next `length` bytes, and moves this one past them.
+    ///
+    /// Returns `Err(InvalidMessage::MessageTooShort)` if there are not enough bytes.
     pub(crate) fn sub(&mut self, length: usize) -> Result<Self, InvalidMessage> {
         match self.take(length) {
             Some(bytes) => Ok(Reader::new(bytes)),
@@ -482,7 +485,7 @@ impl<'a> Reader<'a> {
 
     /// Borrow an array of `N` bytes from the buffer.
     ///
-    /// If there are not enough bytes remaining `Err(InvalidMessage::MissingData)` is returned instead
+    /// If there are not enough bytes remaining `Err(InvalidMessage::MissingData)` is returned instead.
     pub(crate) fn take_array<const N: usize>(
         &mut self,
         ty: &'static str,
@@ -507,7 +510,7 @@ impl<'a> Reader<'a> {
 
     /// Borrows a slice of all the remaining bytes.
     ///
-    /// Moves the cursor to the end of the buffer length.
+    /// Leaves this reader empty.
     pub(crate) fn rest(&mut self) -> &'a [u8] {
         mem::take(&mut self.buffer)
     }

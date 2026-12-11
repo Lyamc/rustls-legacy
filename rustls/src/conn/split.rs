@@ -1,23 +1,26 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
-use core::ops::{DerefMut, Range};
+use core::ops::Range;
 use std::sync::MutexGuard;
 
-use super::receive::{Discard, JoinOutput};
-use crate::client::ClientSide;
-use crate::common_state::UnborrowedPayload;
-use crate::conn::{
-    ConnectionCore, MessageIter, ReceivePath, SendOutput, SendPath, TlsInputBuffer, WrittenInto,
+use super::kernel::KernelConnection;
+use super::receive::JoinOutput;
+use super::{
+    Connection, ConnectionOutputs, DataKind, Encrypter, MessageIter, MessageIterMode, ReceivePath,
+    SendOutput, SendPath, SideData, Tcp, TlsInputBuffer,
 };
-use crate::crypto::cipher::{MessageEncrypter, OutboundPlain};
+use crate::client::ClientSide;
+use crate::common_state::{ConnectionOutput, Event, OutputEvent, UnborrowedPayload};
+use crate::conn::private::SideOutput;
+use crate::crypto::cipher::OutboundPlain;
 use crate::enums::ProtocolVersion;
-use crate::error::{AlertDescription, ErrorWithAlert};
+use crate::error::{AlertDescription, ApiMisuse, Error};
 use crate::lock::Mutex;
 use crate::msgs::{AlertLevel, Delocator, Message};
+use crate::suites::ExtractedSecrets;
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleTrafficSend;
-use crate::{ConnectionOutputs, Error, SideData};
 
 /// A post-handshake connection which has been split by direction.
 ///
@@ -32,13 +35,80 @@ pub struct SplitConnection<Side: SideData> {
     pub receive: ReceiveTraffic<Side>,
     /// Facts about the connection established during the handshake.
     pub outputs: ConnectionOutputs,
+    /// Role-specific facts about the connection established during the handshake.
+    ///
+    /// This is [`ClientSide`] for clients and [`ServerSide`] for servers.
+    ///
+    /// [`ServerSide`]: crate::server::ServerSide
+    pub side_outputs: Side,
 }
 
-impl<Side: SideData> TryFrom<ConnectionCore<Side>> for SplitConnection<Side> {
+impl<Side: SideData> SplitConnection<Side> {
+    /// Extract secrets and a [`KernelConnection`], so they can be used when
+    /// configuring kTLS, for example.
+    ///
+    /// Should be used with care as it exposes secret key material.
+    ///
+    /// All TLS data previously written into caller-provided buffers must be sent to the peer before
+    /// calling this function.
+    ///
+    /// The returned [`KernelConnection`] continues to own the connection's
+    /// secrets, so it can compute new traffic secrets on key update and (for
+    /// client connections) accept session tickets.  See the [`kernel`] module
+    /// documentation for the details.
+    ///
+    /// This fails if the connection was not made with [`enable_secret_extraction`] set,
+    /// or if the send half has pending data queued by the receive half (see
+    /// [`ReceiveTrafficState::FlushSender`]). Flush any pending data with
+    /// [`SendTraffic::write()`] before calling this.
+    ///
+    /// [`kernel`]: crate::kernel
+    /// [`enable_secret_extraction`]: crate::ClientConfig::enable_secret_extraction
+    pub fn dangerous_into_kernel_connection(
+        self,
+    ) -> Result<(ExtractedSecrets, KernelConnection<Side>), Error> {
+        let Self {
+            send,
+            receive,
+            outputs,
+            side_outputs: _,
+        } = self;
+
+        // drop our handle on the send path, so `receive` holds the only one.
+        drop(send);
+
+        let ReceiveTraffic {
+            state, recv, send, ..
+        } = receive;
+
+        let send = Arc::into_inner(send)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+
+        // pending data has consumed send sequence numbers so discarding it here
+        // would leave the extracted secrets ahead of what the peer receives.
+        if send.pending_send_data() {
+            return Err(ApiMisuse::KernelConnectionWithPendingSendData.into());
+        }
+
+        Connection::<Side, Tcp>::from_parts_into_kernel_connection(send.send, recv, outputs, state)
+    }
+}
+
+impl<Side: SideData> TryFrom<Connection<Side, Tcp>> for SplitConnection<Side> {
     type Error = Error;
 
-    fn try_from(conn: ConnectionCore<Side>) -> Result<Self, Error> {
-        let send = Arc::new(Mutex::new(conn.common.send));
+    fn try_from(conn: Connection<Side, Tcp>) -> Result<Self, Error> {
+        // `SplitConnection` cannot be used to progress a handshake.
+        if conn.is_handshaking() {
+            return Err(ApiMisuse::SplitDuringHandshake.into());
+        }
+
+        let send = Arc::new(Mutex::new(SendInner {
+            send: conn.common.send,
+            aside_buffer: Vec::new(),
+        }));
         let state = conn.state?;
 
         Ok(Self {
@@ -50,6 +120,7 @@ impl<Side: SideData> TryFrom<ConnectionCore<Side>> for SplitConnection<Side> {
                 pending_flush_sender: false,
             },
             outputs: conn.common.outputs,
+            side_outputs: conn.side,
         })
     }
 }
@@ -57,78 +128,48 @@ impl<Side: SideData> TryFrom<ConnectionCore<Side>> for SplitConnection<Side> {
 /// The send-side of a connection, after a successful handshake.
 ///
 /// You can use this object to send data to the peer.
-pub struct SendTraffic(pub(crate) Arc<Mutex<SendPath>>);
+pub struct SendTraffic(pub(super) Arc<Mutex<SendInner>>);
 
 impl SendTraffic {
     /// Write application data to the peer.
     ///
-    /// The TLS data to send to the peer is returned. This data should then
-    /// be communicated to the peer, in order.
-    pub fn write(&mut self, application_data: OutboundPlain<'_>) -> Vec<Vec<u8>> {
-        let mut inner = self.0.lock().unwrap();
-        inner.maybe_refresh_traffic_keys();
-        inner.send_appdata_encrypt(application_data);
-        inner.sendable_tls.take()
-    }
-
-    /// Write application data to the peer, encrypting directly into `out`.
+    /// The TLS data to send to the peer is written into `tls`. This data should then be
+    /// communicated to the peer.
     ///
-    /// Unlike [`SendTraffic::write()`], this does not allocate or buffer
-    /// internally. Encrypted records are written straight into the caller's
-    /// buffer, along with any internally-queued records (such as a pending
-    /// `key_update`).
+    /// When you need to handle a [`ReceiveTrafficState::FlushSender`] state, you can call this
+    /// method with [`OutboundPlain::new_empty()`] to flush any pending TLS data to the peer.
     ///
-    /// Records are written while `out` has space for them. The returned
-    /// [`WrittenInto`] indicates how much of `application_data` was consumed and
-    /// how many bytes were written to `out`. Once the written bytes have been
-    /// communicated to the peer, call again with the unconsumed remainder of
-    /// `application_data`.
+    /// If this returns an error, it may nevertheless have written data into `tls` which should
+    /// be communicated to the peer.
     ///
-    /// There is deliberately no way to ask how large `out` needs to be:
-    /// the receive half of the connection shares the send state and may
-    /// queue records concurrently, so any such answer could be stale
-    /// before it was used. Instead, loop on the returned [`WrittenInto`].
-    pub fn write_tls_into(
+    /// See [`Connection::write()`][crate::Connection::write] for the conditions under which
+    /// this fails.
+    pub fn write(
         &mut self,
         application_data: OutboundPlain<'_>,
-        out: &mut [u8],
-    ) -> Result<WrittenInto, Error> {
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
-        inner.maybe_refresh_traffic_keys();
-        inner.write_appdata_into(application_data, out)
+        inner.pump(tls);
+        inner
+            .send
+            .send_appdata_encrypt(DataKind::Traffic(application_data), tls)
+            .map(|_| ())
     }
 
     /// Conclude sending traffic by sending a `close_notify` alert.
     ///
-    /// The alert is written into a Vec which is returned along with any pending data.
+    /// The alert is written into `tls` along with any pending data.
     /// This data should then be communicated to the peer.
     ///
     /// This is the final possible operation with a [`SendTraffic`].
-    pub fn close(mut self) -> Vec<Vec<u8>> {
+    pub fn close(self, tls: &mut Vec<u8>) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
-        inner.send_close_notify();
-        drop(inner);
-        self.take_data()
+        inner.pump(tls);
+        inner.send.send_close_notify(tls)
     }
 
-    /// Obtain any pending data to write to the peer.
-    ///
-    /// Any such pending data will be output with any call to [`SendTraffic::write()`]
-    /// so there is no need to call this function if you have recently written data
-    /// using this.
-    ///
-    /// The TLS data to send to the peer is returned. This data should then
-    /// be communicated to the peer.
-    ///
-    /// This is useful to handle a [`ReceiveTrafficState::FlushSender`] event, but
-    /// where you don't have any plaintext to send.
-    pub fn take_data(&mut self) -> Vec<Vec<u8>> {
-        let mut inner = self.0.lock().unwrap();
-        inner.maybe_refresh_traffic_keys();
-        inner.sendable_tls.take()
-    }
-
-    /// Sends a TLS1.3 `key_update` message to refresh a connection's keys.
+    /// Writes a TLS 1.3 `key_update` message into `tls` to refresh a connection's keys.
     ///
     /// The main reason to call this manually is to roll keys when it is known
     /// a connection will be idle for a long period.
@@ -143,21 +184,19 @@ impl SendTraffic {
     /// Once we receive that response, we refresh our decryption keys to match.
     /// At the end of this process, keys in both directions have been refreshed.
     ///
-    /// Note that this process does not happen synchronously: this call just
-    /// arranges that the `key_update` message will be included in the next
-    /// `write()` output.
-    ///
     /// This returns an error if a version prior to TLS1.3 is negotiated.
     ///
     /// # Usage advice
     /// Note that other implementations (including rustls) may enforce limits on
     /// the number of `key_update` messages allowed on a given connection to prevent
     /// denial of service. Therefore, this should be called sparingly.
-    pub fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
-        self.0
-            .lock()
-            .unwrap()
-            .refresh_traffic_keys()
+    ///
+    /// rustls only allows one outstanding request at a time; this function succeeds
+    /// but sends nothing if a request is already in-flight.
+    pub fn refresh_traffic_keys(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        inner.pump(tls);
+        inner.send.refresh_traffic_keys(tls)
     }
 }
 
@@ -168,33 +207,59 @@ impl fmt::Debug for SendTraffic {
     }
 }
 
+pub(super) struct SendInner {
+    send: SendPath,
+    aside_buffer: Vec<u8>,
+}
+
+impl SendInner {
+    fn pump(&mut self, tls: &mut Vec<u8>) {
+        tls.extend_from_slice(&self.aside_buffer);
+        self.aside_buffer.clear();
+    }
+
+    fn pending_send_data(&self) -> bool {
+        !self.aside_buffer.is_empty() || self.send.has_queued_key_update()
+    }
+
+    fn send_alert(&mut self, level: AlertLevel, desc: AlertDescription) -> Result<(), Error> {
+        self.send
+            .send_alert(level, desc, &mut self.aside_buffer)
+    }
+
+    fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) -> Result<(), Error> {
+        self.send
+            .send_msg(m, must_encrypt, &mut self.aside_buffer)
+    }
+}
+
 /// The receive-side of a connection, after a successful handshake.
 ///
 /// You can use this object to receive data from the peer.
 pub struct ReceiveTraffic<Side: SideData> {
     pub(crate) state: Side::State,
     pub(crate) recv: ReceivePath,
-    pub(crate) send: Arc<Mutex<SendPath>>,
+    pub(super) send: Arc<Mutex<SendInner>>,
     pub(crate) pending_flush_sender: bool,
 }
 
 impl<Side: SideData> ReceiveTraffic<Side> {
     /// Receive application data from the peer.
     ///
-    /// `received_tls` is an instance of the receive buffer abstraction containing
+    /// `input` is an instance of the receive buffer abstraction containing
     /// TLS-protected data received from the peer.
     ///
     /// A [`ReceiveTrafficState`] is returned on success.
     ///
     /// An error from this function permanently breaks the ability to receive
     /// data from the peer. The error may be accompanied by a TLS alert,
-    /// which can be obtained from the returned [`ErrorWithAlert`] and sent
-    /// to the peer. Following this, the underlying IO medium should be
-    /// closed by the application.
+    /// which is sent through the associated [`SendTraffic`].  Callers should
+    /// treat errors received from this function in the same way as
+    /// [`ReceiveTrafficState::FlushSender`] for this reason.
     pub fn read<'a>(
         self,
         input: &'a mut impl TlsInputBuffer,
-    ) -> Result<ReceiveTrafficState<'a, Side>, ErrorWithAlert> {
+    ) -> Result<ReceiveTrafficState<'a, Side>, Error> {
         let Self {
             state,
             mut recv,
@@ -202,6 +267,7 @@ impl<Side: SideData> ReceiveTraffic<Side> {
             mut pending_flush_sender,
         } = self;
 
+        let mut tls_unused = Vec::new();
         let mut send_adapter = SendAdapter::Unlocked(&send);
         let mut state = Ok(state);
         let output = JoinOutput {
@@ -211,19 +277,20 @@ impl<Side: SideData> ReceiveTraffic<Side> {
             side: &mut Discard,
         };
 
-        let mut iter = MessageIter::<Side>::receive(input, &mut state, &mut recv, output);
-        let received_plain = match iter.next() {
+        let mut iter = MessageIter::<Side, _>::receive(
+            input,
+            &mut tls_unused,
+            &mut state,
+            &mut recv,
+            output,
+            MessageIterMode::All,
+        );
+        let received_plain = match iter.next(false) {
             Some(Ok(payload)) => Some(payload),
-            Some(Err(error)) => {
-                return Err(ErrorWithAlert::new(
-                    error,
-                    send_adapter
-                        .as_locked(false)
-                        .deref_mut(),
-                ));
-            }
+            Some(Err(error)) => return Err(error),
             None => None,
         };
+        debug_assert!(tls_unused.is_empty());
 
         // nb. state consumed only on error.
         let state = state.unwrap();
@@ -231,11 +298,13 @@ impl<Side: SideData> ReceiveTraffic<Side> {
         if let Some(unborrowed) = received_plain {
             let pending_discard = recv.deframer.take_discard();
             let UnborrowedPayload::Unborrowed(range) = unborrowed else {
-                return Err(Error::Unreachable("decrypted data should be borrowed").into());
+                return Err(Error::Unreachable("decrypted data should be borrowed"));
             };
+
             if let SendAdapter::Locked { send_required, .. } = send_adapter {
                 pending_flush_sender |= send_required;
             }
+
             drop(send_adapter);
             return Ok(ReceiveTrafficState::Available(ReceivedApplicationData {
                 range,
@@ -441,16 +510,16 @@ impl<Side: SideData> FlushSender<Side> {
 /// for the remainder of the processing. This means that, for example,
 /// a sequence of sent messages is not interleaved with others from another
 /// thread.
-enum SendAdapter<'a> {
-    Unlocked(&'a Mutex<SendPath>),
+pub(super) enum SendAdapter<'a> {
+    Unlocked(&'a Mutex<SendInner>),
     Locked {
-        guard: MutexGuard<'a, SendPath>,
+        guard: MutexGuard<'a, SendInner>,
         send_required: bool,
     },
 }
 
 impl<'a> SendAdapter<'a> {
-    fn as_locked<'b>(&'b mut self, may_send: bool) -> &'b mut MutexGuard<'a, SendPath> {
+    fn as_locked<'b>(&'b mut self, may_send: bool) -> &'b mut MutexGuard<'a, SendInner> {
         if let Self::Unlocked(m) = self {
             *self = Self::Locked {
                 guard: m.lock().unwrap(),
@@ -472,39 +541,71 @@ impl<'a> SendAdapter<'a> {
 impl SendOutput for SendAdapter<'_> {
     fn negotiated_version(&mut self, version: ProtocolVersion) {
         self.as_locked(false)
+            .send
             .negotiated_version(version);
     }
 
-    fn ensure_key_update_queued(&mut self) {
+    fn queue_requested_key_update(&mut self) -> Result<(), Error> {
         // waking the sender here is a policy decision to encourage timely execution of
         // the write-side key update, it is not strictly required at a protocol level.
         self.as_locked(true)
-            .ensure_key_update_queued();
+            .send
+            .queue_requested_key_update()
     }
 
-    fn set_encrypter(&mut self, cipher: Box<dyn MessageEncrypter>, max_messages: u64) {
+    fn note_key_update_response(&mut self) {
         self.as_locked(false)
-            .set_encrypter(cipher, max_messages);
+            .send
+            .note_key_update_response();
+    }
+
+    fn set_encrypter(&mut self, encrypter: Encrypter) {
+        self.as_locked(false)
+            .send
+            .set_encrypter(encrypter);
     }
 
     fn update_key_schedule(&mut self, schedule: Box<KeyScheduleTrafficSend>) {
         self.as_locked(false)
+            .send
             .update_key_schedule(schedule);
     }
 
-    fn send_alert(&mut self, level: AlertLevel, desc: AlertDescription) {
+    fn send_alert(
+        &mut self,
+        level: AlertLevel,
+        desc: AlertDescription,
+        _wrong_thread_tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         self.as_locked(true)
             .send_alert(level, desc)
     }
 
     fn start_traffic(&mut self) {
-        self.as_locked(false).start_traffic();
+        self.as_locked(false)
+            .send
+            .start_traffic();
     }
 
-    fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) {
+    fn send_msg(
+        &mut self,
+        m: Message<'_>,
+        must_encrypt: bool,
+        _wrong_thread_tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         self.as_locked(true)
             .send_msg(m, must_encrypt)
     }
+}
+
+struct Discard;
+
+impl ConnectionOutput for Discard {
+    fn handle(&mut self, _ev: OutputEvent<'_>) {}
+}
+
+impl SideOutput for Discard {
+    fn emit(&mut self, _ev: Event) {}
 }
 
 #[cfg(test)]
@@ -514,29 +615,91 @@ mod tests {
 
     #[test]
     fn send_adapter_flag() {
+        let mut tls = Vec::new();
         assert!(!send_flag_for(
             |adapter| adapter.negotiated_version(ProtocolVersion::TLSv1_3)
         ));
-        assert!(send_flag_for(|adapter| adapter.ensure_key_update_queued()));
-        assert!(!send_flag_for(
-            |adapter| adapter.set_encrypter(Box::new(Tls13Cipher), 1234)
-        ));
+        assert!(send_flag_for(|adapter| adapter
+            .queue_requested_key_update()
+            .unwrap()));
+        assert!(!send_flag_for(|adapter| adapter.note_key_update_response()));
+        assert!(!send_flag_for(|adapter| adapter.set_encrypter(Encrypter {
+            encrypter: Box::new(Tls13Cipher),
+            limit: 1234,
+        })));
         // update_key_schedule too hard
-        assert!(send_flag_for(|adapter| adapter.send_alert(
-            AlertLevel::Fatal,
-            AlertDescription::CertificateUnknown
-        )));
+        assert!(send_flag_for(|adapter| adapter
+            .send_alert(
+                AlertLevel::Fatal,
+                AlertDescription::CertificateUnknown,
+                &mut tls,
+            )
+            .unwrap()));
         assert!(!send_flag_for(|adapter| adapter.start_traffic()));
-        assert!(send_flag_for(
-            |adapter| adapter.send_msg(Message::build_key_update_notify(), false)
-        ));
+        assert!(send_flag_for(|adapter| adapter
+            .send_msg(Message::build_key_update_notify(), false, &mut tls,)
+            .unwrap()));
+    }
+
+    #[test]
+    fn pending_send_data() {
+        let mut send = SendPath::default();
+        send.set_encrypter(Encrypter {
+            encrypter: Box::new(Tls13Cipher),
+            limit: 1234,
+        });
+        send.may_send_application_data = true;
+
+        let mut inner = SendInner {
+            send,
+            aside_buffer: Vec::new(),
+        };
+        assert!(!inner.pending_send_data());
+
+        // an aside alert is pending until pumped
+        inner
+            .send_alert(AlertLevel::Fatal, AlertDescription::DecodeError)
+            .unwrap();
+        assert!(inner.pending_send_data());
+
+        let mut tls = Vec::new();
+        inner.pump(&mut tls);
+        assert!(!tls.is_empty());
+        assert!(!inner.pending_send_data());
+
+        // subsequent attempts no longer work
+        assert_eq!(
+            inner
+                .send
+                .queue_requested_key_update()
+                .unwrap_err(),
+            Error::EncryptError
+        );
+        assert!(!inner.pending_send_data());
+
+        tls.clear();
+        assert_eq!(
+            inner
+                .send
+                .send_appdata_encrypt(DataKind::Traffic(b"x".as_slice().into()), &mut tls)
+                .unwrap_err(),
+            Error::ApiMisuse(ApiMisuse::WriteAfterSendPathClosed)
+        );
+        assert!(tls.is_empty());
+        assert!(!inner.pending_send_data());
     }
 
     fn send_flag_for(f: impl FnOnce(&mut SendAdapter<'_>)) -> bool {
         let mut send = SendPath::default();
-        send.set_encrypter(Box::new(Tls13Cipher), 1234);
+        send.set_encrypter(Encrypter {
+            encrypter: Box::new(Tls13Cipher),
+            limit: 1234,
+        });
 
-        let send = Mutex::new(send);
+        let send = Mutex::new(SendInner {
+            send,
+            aside_buffer: Vec::new(),
+        });
 
         let mut adapter = SendAdapter::Unlocked(&send);
         f(&mut adapter);

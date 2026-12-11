@@ -9,10 +9,13 @@ use pki_types::PrivateKeyDer;
 use pki_types::{FipsStatus, ServerName, UnixTime};
 
 use super::ech::EchMode;
-use super::handy::{ClientSessionMemoryCache, FailResolveClientCert, NoClientSessionStorage};
+#[cfg(feature = "std")]
+use super::handy::ClientSessionMemoryCache;
+use super::handy::{FailResolveClientCert, NoClientSessionStorage};
 use super::{Tls12Session, Tls13Session};
 use crate::builder::{ConfigBuilder, WantsVerifier};
 use crate::client::connection::ClientConnectionBuilder;
+use crate::common_state::Protocol;
 #[cfg(doc)]
 use crate::crypto;
 use crate::crypto::kx::NamedGroup;
@@ -24,10 +27,13 @@ use crate::error::{ApiMisuse, Error};
 use crate::key_log::NoKeyLog;
 use crate::suites::SupportedCipherSuite;
 use crate::sync::Arc;
-use crate::time_provider::{DefaultTimeProvider, TimeProvider};
+#[cfg(feature = "std")]
+use crate::time_provider::DefaultTimeProvider;
+use crate::time_provider::TimeProvider;
+use crate::verify::ServerVerifier;
 #[cfg(feature = "webpki")]
 use crate::webpki::{self, WebPkiServerVerifier};
-use crate::{DistinguishedName, DynHasher, KeyLog, compress, verify};
+use crate::{DistinguishedName, DynHasher, KeyLog, compress, quic};
 
 /// Common configuration for (typically) all connections made by a program.
 ///
@@ -39,7 +45,7 @@ use crate::{DistinguishedName, DynHasher, KeyLog, compress, verify};
 /// These must be created via the [`ClientConfig::builder()`] or [`ClientConfig::builder_with_details()`]
 /// function.
 ///
-/// Note that using [`ConfigBuilder<ClientConfig, WantsVersions>::with_ech()`] will produce a common
+/// Note that using [`ConfigBuilder<ClientConfig, WantsVerifier>::with_ech()`] will produce a common
 /// configuration specific to the provided [`crate::client::EchConfig`] that may not be appropriate
 /// for all connections made by the program. In this case the configuration should only be shared
 /// by connections intended for domains that offer the provided [`crate::client::EchConfig`] in
@@ -48,7 +54,7 @@ use crate::{DistinguishedName, DynHasher, KeyLog, compress, verify};
 /// # Defaults
 ///
 /// * [`ClientConfig::max_fragment_size`]: the default is `None` (meaning 16kB).
-/// * [`ClientConfig::resumption`]: supports resumption with up to 256 server names, using session
+/// * [`ClientConfig::resumption`]: supports resumption for up to 32 server names, using session
 ///   ids or tickets, with a max of eight tickets per server.
 /// * [`ClientConfig::alpn_protocols`]: the default is empty -- no ALPN protocol is negotiated.
 /// * [`ClientConfig::key_log`]: key material is not logged.
@@ -63,25 +69,29 @@ pub struct ClientConfig {
     /// If empty, no ALPN extension is sent.
     pub alpn_protocols: Vec<ApplicationProtocol<'static>>,
 
-    /// Whether to check the selected ALPN was offered.
+    /// What requirements to place on the server's ALPN choice.
     ///
-    /// The default is true.
-    pub check_selected_alpn: bool,
+    /// QUIC connections always use [`AlpnPolicy::Strict`], as RFC 9001 requires.
+    ///
+    /// The default is [`AlpnPolicy::Lax`].
+    pub alpn_policy: AlpnPolicy,
 
     /// How and when the client can resume a previous session.
     ///
     /// # Sharing `resumption` between `ClientConfig`s
     /// In a program using many `ClientConfig`s it may improve resumption rates
     /// (which has a significant impact on connection performance) if those
-    /// configs share a single `Resumption`.
+    /// configs share a single [`Resumption`].
     ///
     /// However, resumption is only allowed between two `ClientConfig`s if their
-    /// `client_auth_cert_resolver` (ie, potential client authentication credentials)
-    /// and `verifier` (ie, server certificate verification settings):
+    /// `client_auth_cert_resolver` (ie, potential client authentication credentials),
+    /// `verifier` (ie, server certificate verification settings), and `time_provider`
+    /// (ie, verification time source):
     ///
     /// - are the same type (determined by hashing their `TypeId`), and
     /// - input the same data into [`ServerVerifier::hash_config()`] and
-    ///   [`ClientCredentialResolver::hash_config()`].
+    ///   [`ClientCredentialResolver::hash_config()`] (note that time providers are
+    ///   assumed to have no state and do not have a `hash_config()`.)
     ///
     /// To illustrate, imagine two `ClientConfig`s `A` and `B`.  `A` fully validates
     /// the server certificate, `B` does not.  If `A` and `B` shared a resumption store,
@@ -89,11 +99,13 @@ pub struct ClientConfig {
     /// store, and then resumed by `A`.  This would give a false impression to the user
     /// of `A` that the server certificate is fully validated.
     ///
-    /// [`ServerVerifier::hash_config()`]: verify::ServerVerifier::hash_config()
+    /// [`ServerVerifier::hash_config()`]: crate::verify::ServerVerifier::hash_config()
     pub resumption: Resumption,
 
-    /// The maximum size of plaintext input to be emitted in a single TLS record.
-    /// A value of None is equivalent to the [TLS maximum] of 16 kB.
+    /// The maximum size of TLS record to be emitted.
+    ///
+    /// A value of None is equivalent to the [TLS maximum] of 16 kB, and this is
+    /// the default.
     ///
     /// rustls enforces an arbitrary minimum of 32 bytes for this field.
     /// Out of range values are reported as errors when initializing a connection.
@@ -101,7 +113,7 @@ pub struct ClientConfig {
     /// Setting this value to a little less than the TCP MSS may improve latency
     /// for stream-y workloads.
     ///
-    /// [TLS maximum]: https://datatracker.ietf.org/doc/html/rfc8446#section-5.1
+    /// [TLS maximum]: https://www.rfc-editor.org/info/rfc9846#section-5.1
     pub max_fragment_size: Option<usize>,
 
     /// Whether to send the Server Name Indication (SNI) extension
@@ -110,8 +122,11 @@ pub struct ClientConfig {
     /// The default is true.
     pub enable_sni: bool,
 
-    /// How to output key material for debugging.  The default
-    /// does nothing.
+    /// How to output key material for debugging.
+    ///
+    /// The default does nothing.
+    ///
+    /// See [RFC 9850](https://www.rfc-editor.org/info/rfc9850) for background.
     pub key_log: Arc<dyn KeyLog>,
 
     /// Allows traffic secrets to be extracted after the handshake,
@@ -134,7 +149,7 @@ pub struct ClientConfig {
     /// **D.Q Transition of the TLS 1.2 KDF to Support the Extended Master
     /// Secret** from [FIPS 140-3 IG.pdf].
     ///
-    /// [RFC 7627]: https://datatracker.ietf.org/doc/html/rfc7627
+    /// [RFC 7627]: https://www.rfc-editor.org/info/rfc7627
     /// [FIPS 140-3 IG.pdf]: https://csrc.nist.gov/csrc/media/Projects/cryptographic-module-validation-program/documents/fips%20140-3/FIPS%20140-3%20IG.pdf
     pub require_ems: bool,
 
@@ -142,7 +157,7 @@ pub struct ClientConfig {
     ///
     /// Set to `None` to disable sending the extension (the default).
     ///
-    /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
+    /// [RFC 9149]: https://www.rfc-editor.org/info/rfc9149
     pub send_ticket_request: Option<TicketRequest>,
 
     /// Items that affect the fundamental security properties of a connection.
@@ -150,26 +165,26 @@ pub struct ClientConfig {
 
     /// How to decompress the server's certificate chain.
     ///
-    /// If this is non-empty, the [RFC8779] certificate compression
+    /// If this is non-empty, the [RFC 8879] certificate compression
     /// extension is offered, and any compressed certificates are
     /// transparently decompressed during the handshake.
     ///
     /// This only applies to TLS1.3 connections.  It is ignored for
     /// TLS1.2 connections.
     ///
-    /// [RFC8779]: https://datatracker.ietf.org/doc/rfc8879/
+    /// [RFC 8879]: https://datatracker.ietf.org/doc/rfc8879/
     pub cert_decompressors: Vec<&'static dyn compress::CertDecompressor>,
 
     /// How to compress the client's certificate chain.
     ///
     /// If a server supports this extension, and advertises support
     /// for one of the compression algorithms included here, the
-    /// client certificate will be compressed according to [RFC8779].
+    /// client certificate will be compressed according to [RFC 8879].
     ///
     /// This only applies to TLS1.3 connections.  It is ignored for
     /// TLS1.2 connections.
     ///
-    /// [RFC8779]: https://datatracker.ietf.org/doc/rfc8879/
+    /// [RFC 8879]: https://datatracker.ietf.org/doc/rfc8879/
     pub cert_compressors: Vec<&'static dyn compress::CertCompressor>,
 
     /// Caching for compressed certificates.
@@ -188,6 +203,7 @@ impl ClientConfig {
     /// This will use the provider's configured ciphersuites.
     ///
     /// For more information, see the [`ConfigBuilder`] documentation.
+    #[cfg(feature = "std")]
     pub fn builder(provider: Arc<CryptoProvider>) -> ConfigBuilder<Self, WantsVerifier> {
         Self::builder_with_details(provider, Arc::new(DefaultTimeProvider))
     }
@@ -233,6 +249,16 @@ impl ClientConfig {
         danger::DangerousClientConfig { cfg: self }
     }
 
+    /// Check that this configuration can be used for QUIC connections.
+    ///
+    /// QUIC requires TLS 1.3 with a QUIC-compatible `TLS13_AES_128_GCM_SHA256` cipher suite to
+    /// protect initial packets (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
+    ///
+    /// These are the same checks made when creating a QUIC client connection.
+    pub fn check_quic(&self) -> Result<quic::Suite, Error> {
+        self.provider().quic_initial()
+    }
+
     /// Return the FIPS validation status for connections made with this configuration.
     ///
     /// This is different from [`CryptoProvider::fips()`]: [`CryptoProvider::fips()`]
@@ -266,12 +292,12 @@ impl ClientConfig {
     /// Return the verifier for this client configuration.
     ///
     /// This is the object that determines how server certificates are verified.
-    pub fn verifier(&self) -> &Arc<dyn verify::ServerVerifier> {
+    pub fn verifier(&self) -> &Arc<dyn ServerVerifier> {
         &self.domain.verifier
     }
 
-    pub(crate) fn supports_version(&self, v: ProtocolVersion) -> bool {
-        self.domain.provider.supports_version(v)
+    pub(crate) fn supports_version(&self, v: ProtocolVersion, protocol: Protocol) -> bool {
+        self.domain.provider.supports_version(v) && protocol.supports_version(v)
     }
 
     pub(super) fn find_cipher_suite(&self, suite: CipherSuite) -> Option<SupportedCipherSuite> {
@@ -292,6 +318,21 @@ impl ClientConfig {
     pub(super) fn config_hash(&self) -> [u8; 32] {
         self.domain.config_hash
     }
+}
+
+/// What requirements a client places on the server's ALPN choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum AlpnPolicy {
+    /// The server is allowed to not select a protocol, but any it selects must have been offered.
+    #[default]
+    Lax,
+    /// The server is required to select an offered protocol, if any were offered.
+    ///
+    /// Otherwise the handshake fails with [`Error::NoApplicationProtocol`].
+    Strict,
+    /// The server is allowed to select a protocol which wasn't offered.
+    Unchecked,
 }
 
 struct HashAdapter<'a>(&'a mut dyn hash::Context);
@@ -382,21 +423,24 @@ impl ClientSessionKey<'_> {
 
 /// A trait for the ability to choose a certificate chain and
 /// private key for the purposes of client authentication.
-pub trait ClientCredentialResolver: fmt::Debug + Send + Sync {
+pub trait ClientCredentialResolver: fmt::Debug + Send + Sync + Any {
     /// Resolve a client certificate chain/private key to use as the client's identity.
     ///
-    /// The `SelectedCredential` returned from this method contains an identity and a
+    /// The [`SelectedCredential`] returned from this method contains an identity and a
     /// one-time-use [`Signer`] wrapping the private key. This is usually obtained via a
     /// [`Credentials`], on which an implementation can call [`Credentials::signer()`].
     /// An implementation can either store long-lived [`Credentials`] values, or instantiate
     /// them as needed using one of its constructors.
     ///
-    /// Return `None` to continue the handshake without any client
-    /// authentication.  The server may reject the handshake later
-    /// if it requires authentication.
+    /// Return `None` to continue the handshake without any client authentication.  The server
+    /// may reject the handshake later if it requires authentication.
     ///
-    /// [RFC 5280 A.1]: https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+    /// The returned identity must be of the type given by [`CredentialRequest::negotiated_type()`];
+    /// otherwise the handshake fails with [`ApiMisuse::UnofferedCertificateType`].
     ///
+    /// [RFC 5280 A.1]: https://www.rfc-editor.org/info/rfc5280#appendix-A.1
+    ///
+    /// [`ApiMisuse::UnofferedCertificateType`]: crate::error::ApiMisuse::UnofferedCertificateType
     /// [`Credentials`]: crate::crypto::Credentials
     /// [`Credentials::signer()`]: crate::crypto::Credentials::signer
     /// [`Signer`]: crate::crypto::Signer
@@ -407,7 +451,7 @@ pub trait ClientCredentialResolver: fmt::Debug + Send + Sync {
     /// Should return the empty slice if the resolver does not have any credentials to send.
     /// Implementations should return the same value every time.
     ///
-    /// See [RFC 7250](https://tools.ietf.org/html/rfc7250) for more information.
+    /// See [RFC 7250](https://www.rfc-editor.org/info/rfc7250) for more information.
     fn supported_certificate_types(&self) -> &'static [CertificateType];
 
     /// Instance configuration should be input to `h`.
@@ -443,9 +487,9 @@ impl CredentialRequest<'_> {
 
     /// The negotiated certificate type.
     ///
-    /// If the server does not support [RFC 7250], this will be `CertificateType::X509`.
+    /// If the server does not support [RFC 7250], this will be [`CertificateType::X509`].
     ///
-    /// [RFC 7250]: https://tools.ietf.org/html/rfc7250
+    /// [RFC 7250]: https://www.rfc-editor.org/info/rfc7250
     pub fn negotiated_type(&self) -> CertificateType {
         self.negotiated_type
     }
@@ -465,7 +509,7 @@ pub(super) struct SecurityDomain {
     provider: Arc<CryptoProvider>,
 
     /// How to verify the server certificate chain.
-    verifier: Arc<dyn verify::ServerVerifier>,
+    verifier: Arc<dyn ServerVerifier>,
 
     /// How to decide what client auth certificate/keys to use.
     client_auth_cert_resolver: Arc<dyn ClientCredentialResolver>,
@@ -477,7 +521,7 @@ impl SecurityDomain {
     pub(crate) fn new(
         provider: Arc<CryptoProvider>,
         client_auth_cert_resolver: Arc<dyn ClientCredentialResolver + 'static>,
-        verifier: Arc<dyn verify::ServerVerifier + 'static>,
+        verifier: Arc<dyn ServerVerifier + 'static>,
         time_provider: Arc<dyn TimeProvider + 'static>,
     ) -> Self {
         // Use a hash function that outputs at least 32 bytes.
@@ -492,19 +536,13 @@ impl SecurityDomain {
 
         // Include TypeId of impl, so two different types with different non-configured
         // behavior do not collide even if their `hash_config()`s are the same.
-        client_auth_cert_resolver
-            .type_id()
-            .hash(&mut DynHasher(&mut adapter));
+        Any::type_id(client_auth_cert_resolver.as_ref()).hash(&mut DynHasher(&mut adapter));
         client_auth_cert_resolver.hash_config(&mut adapter);
 
-        verifier
-            .type_id()
-            .hash(&mut DynHasher(&mut adapter));
+        Any::type_id(verifier.as_ref()).hash(&mut DynHasher(&mut adapter));
         verifier.hash_config(&mut adapter);
 
-        time_provider
-            .type_id()
-            .hash(&mut DynHasher(&mut adapter));
+        Any::type_id(time_provider.as_ref()).hash(&mut DynHasher(&mut adapter));
 
         let config_hash = h.finish().as_ref()[..32]
             .try_into()
@@ -519,7 +557,7 @@ impl SecurityDomain {
         }
     }
 
-    fn with_verifier(&self, verifier: Arc<dyn verify::ServerVerifier + 'static>) -> Self {
+    fn with_verifier(&self, verifier: Arc<dyn ServerVerifier + 'static>) -> Self {
         let Self {
             time_provider,
             provider,
@@ -552,6 +590,7 @@ impl Resumption {
     ///
     /// This is the default `Resumption` choice, and enables resuming a TLS 1.2 session with
     /// a session id or RFC 5077 ticket.
+    #[cfg(feature = "std")]
     pub fn in_memory_sessions(num: usize) -> Self {
         Self {
             store: Arc::new(ClientSessionMemoryCache::new(num)),
@@ -591,7 +630,14 @@ impl Default for Resumption {
     /// Create an in-memory session store resumption with up to 256 server names, allowing
     /// a TLS 1.2 session to resume with a session id or RFC 5077 ticket.
     fn default() -> Self {
-        Self::in_memory_sessions(256)
+        #[cfg(feature = "std")]
+        {
+            Self::in_memory_sessions(256)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::disabled()
+        }
     }
 }
 
@@ -615,7 +661,7 @@ pub enum Tls12Resumption {
 /// Number of TLS 1.3 session tickets to request via the [RFC 9149]
 /// `ticket_request` extension.
 ///
-/// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
+/// [RFC 9149]: https://www.rfc-editor.org/info/rfc9149
 #[expect(clippy::exhaustive_structs)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TicketRequest {
@@ -706,20 +752,19 @@ impl ConfigBuilder<ClientConfig, WantsVerifier> {
 /// For more information, see the [`ConfigBuilder`] documentation.
 #[derive(Clone)]
 pub struct WantsClientCert {
-    verifier: Arc<dyn verify::ServerVerifier>,
+    verifier: Arc<dyn ServerVerifier>,
     client_ech_mode: Option<EchMode>,
 }
 
 impl ConfigBuilder<ClientConfig, WantsClientCert> {
-    /// Sets a single certificate chain and matching private key for use
-    /// in client authentication.
+    /// Sets a single identity and matching private key for use in client authentication.
     ///
-    /// `cert_chain` is a vector of DER-encoded certificates.
-    /// `key_der` is a DER-encoded private key as PKCS#1, PKCS#8, or SEC1. The
-    /// `aws-lc-rs` and `ring` [`CryptoProvider`]s support
-    /// all three encodings, but other `CryptoProviders` may not.
+    /// - `identity` is the [`Identity`], typically containing a certificate chain.
+    /// - `key_der` is a DER-encoded private key as PKCS#1, PKCS#8, or SEC1.  Supported key
+    ///   formats and types depends on the configured provider.
     ///
-    /// This function fails if `key_der` is invalid.
+    /// This function fails if `key_der` is invalid, or if the `SubjectPublicKeyInfo` from
+    /// the private key does not match the public key from the `identity`.
     #[cfg(feature = "webpki")]
     pub fn with_client_auth_cert(
         self,
@@ -760,7 +805,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
         let require_ems = !matches!(self.provider.fips(), FipsStatus::Unvalidated);
         Ok(ClientConfig {
             alpn_protocols: Vec::new(),
-            check_selected_alpn: true,
+            alpn_policy: AlpnPolicy::default(),
             resumption: Resumption::default(),
             max_fragment_size: None,
             enable_sni: true,

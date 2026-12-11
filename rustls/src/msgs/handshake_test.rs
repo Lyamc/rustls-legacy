@@ -10,7 +10,7 @@ use super::client_hello::{
     EncryptedClientHello, PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer,
     PskKeyExchangeModes, ServerNamePayload,
 };
-use super::codec::{Codec, Reader, SizedPayload, put_u16};
+use super::codec::{Codec, LengthPrefixedBuffer, ListLength, Reader, SizedPayload, put_u16};
 use super::enums::{
     ClientCertificateType, Compression, ECCurveType, EchVersion, ExtensionType, KeyUpdateRequest,
 };
@@ -24,8 +24,8 @@ use super::handshake::{
     SessionId, SingleProtocolName, SupportedEcPointFormats, SupportedProtocolVersions,
 };
 use super::server_hello::{
-    EchConfigContents, EchConfigPayload, HpkeKeyConfig, ServerEncryptedClientHello,
-    ServerExtensions, ServerHelloPayload, ServerTicketRequestHint,
+    EchConfigContents, EchConfigPayload, EncryptedExtensions, HpkeKeyConfig,
+    ServerEncryptedClientHello, ServerExtensions, ServerHelloPayload, ServerTicketRequestHint,
 };
 use super::{HandshakeMessagePayload, HandshakePayload};
 use crate::crypto::cipher::Payload;
@@ -134,11 +134,69 @@ fn refuses_client_exts_with_unparsed_bytes() {
 }
 
 #[test]
+fn refuses_client_ext_with_misplaced_extension() {
+    // `oid_filters`
+    assert_eq!(
+        ClientExtensions::read_bytes(&empty_extension_list(ExtensionType::OIDFilters)).unwrap_err(),
+        InvalidMessage::MisplacedExtension(u16::from(ExtensionType::OIDFilters))
+    );
+
+    // `ech_outer_extensions` may only appear inside an EncodedClientHelloInner
+    let misplaced = ExtensionType::EncryptedClientHelloOuterExtensions;
+    let mut body = Vec::new();
+    vec![ExtensionType::SCT].encode(&mut body);
+    assert_eq!(
+        ClientExtensions::read_bytes(&extension_list(misplaced, &body)).unwrap_err(),
+        InvalidMessage::MisplacedExtension(u16::from(misplaced))
+    );
+}
+
+#[test]
+fn accepts_client_ext_with_legacy_or_unrecognized_extension() {
+    // `heartbeat` is recognized but unmodelled, and legal in a ClientHello
+    assert!(ClientExtensions::read_bytes(&empty_extension_list(ExtensionType::Heartbeat)).is_ok());
+
+    // unrecognized extensions are ignored
+    assert!(
+        ClientExtensions::read_bytes(&empty_extension_list(ExtensionType::from(0x04d2))).is_ok()
+    );
+}
+
+#[test]
 fn refuses_server_ext_with_unparsed_bytes() {
     let bytes = [0x00u8, 0x08, 0x00, 0x0b, 0x00, 0x04, 0x02, 0xf8, 0x01, 0x02];
     assert_eq!(
         ServerExtensions::read_bytes(&bytes).unwrap_err(),
         InvalidMessage::TrailingData("ServerExtensions")
+    );
+}
+
+#[test]
+fn refuses_encrypted_ext_with_misplaced_extension() {
+    for misplaced in [ExtensionType::KeyShare, ExtensionType::ExtendedMainSecret] {
+        assert_eq!(
+            EncryptedExtensions::read_bytes(&empty_extension_list(misplaced)).unwrap_err(),
+            InvalidMessage::MisplacedExtension(u16::from(misplaced))
+        );
+    }
+}
+
+#[test]
+fn accepts_encrypted_ext_with_permitted_unprocessed_extension() {
+    // `supported_groups` and `max_fragment_length` are specified for
+    // EncryptedExtensions, but rustls does not process them there.
+    for permitted in [
+        ExtensionType::EllipticCurves,
+        ExtensionType::MaxFragmentLength,
+    ] {
+        assert!(EncryptedExtensions::read_bytes(&empty_extension_list(permitted)).is_ok());
+    }
+}
+
+#[test]
+fn accepts_encrypted_ext_with_unrecognized_extension() {
+    assert!(
+        EncryptedExtensions::read_bytes(&empty_extension_list(ExtensionType::from(0x04d2))).is_ok()
     );
 }
 
@@ -183,6 +241,35 @@ fn refuses_certificate_req_ext_with_duplicate() {
 }
 
 #[test]
+fn refuses_certificate_req_ext_with_misplaced_extension() {
+    for misplaced in [ExtensionType::KeyShare, ExtensionType::EarlyData] {
+        assert_eq!(
+            CertificateRequestExtensions::read_bytes(&empty_extension_list(misplaced)).unwrap_err(),
+            InvalidMessage::MisplacedExtension(u16::from(misplaced))
+        );
+    }
+}
+
+#[test]
+fn accepts_certificate_req_ext_with_permitted_unprocessed_extension() {
+    // `status_request` and `signed_certificate_timestamp` are specified for
+    // CertificateRequest, but rustls does not process them there.
+    for permitted in [ExtensionType::StatusRequest, ExtensionType::SCT] {
+        assert!(CertificateRequestExtensions::read_bytes(&empty_extension_list(permitted)).is_ok());
+    }
+}
+
+#[test]
+fn accepts_certificate_req_ext_with_unrecognized_extension() {
+    assert!(
+        CertificateRequestExtensions::read_bytes(&empty_extension_list(ExtensionType::from(
+            0x1212
+        )))
+        .is_ok()
+    );
+}
+
+#[test]
 fn refuses_new_session_ticket_ext_with_unparsed_bytes() {
     let bytes = [
         0x00u8, 0x09, 0x00, 0x2a, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01,
@@ -200,6 +287,156 @@ fn refuses_new_session_ticket_ext_with_duplicate_extension() {
         NewSessionTicketExtensions::read_bytes(&bytes).unwrap_err(),
         InvalidMessage::DuplicateExtension(0x0099)
     );
+}
+
+#[test]
+fn refuses_new_session_ticket_ext_with_misplaced_extension() {
+    for misplaced in [ExtensionType::RenegotiationInfo, ExtensionType::KeyShare] {
+        assert_eq!(
+            NewSessionTicketExtensions::read_bytes(&empty_extension_list(misplaced)).unwrap_err(),
+            InvalidMessage::MisplacedExtension(u16::from(misplaced))
+        );
+    }
+}
+
+#[test]
+fn accepts_new_session_ticket_ext_with_unrecognized_extension() {
+    assert!(
+        NewSessionTicketExtensions::read_bytes(&empty_extension_list(ExtensionType::from(0x0420)))
+            .is_ok()
+    );
+}
+
+/// A TLS 1.3 ticket is never given a lifetime longer than seven days.
+#[test]
+fn new_session_ticket_tls13_lifetime_is_at_most_seven_days() {
+    let week = Duration::from_secs(604_800);
+    for (requested, expected) in [
+        (Duration::from_secs(3600), Duration::from_secs(3600)),
+        (week, week),
+        (week + Duration::from_secs(1), week),
+        (Duration::MAX, week),
+    ] {
+        let payload = NewSessionTicketPayloadTls13::new(requested, 0, [0u8; 32], vec![1]);
+        assert_eq!(payload.lifetime, expected);
+        assert_eq!(
+            payload.encoding()[..4],
+            (expected.as_secs() as u32).to_be_bytes()
+        );
+    }
+}
+
+#[test]
+fn refuses_or_permits_every_recognized_extension_type_per_message() {
+    for typ in recognized_extension_types() {
+        let bytes = empty_extension_list(typ);
+        let misplaced = InvalidMessage::MisplacedExtension(u16::from(typ));
+
+        // TLS 1.3 NewSessionTicket: `early_data` is the only specified
+        // extension type.
+        if !NewSessionTicketExtensions::ALL_EXTENSIONS.contains(&typ) {
+            assert_eq!(
+                NewSessionTicketExtensions::read_bytes(&bytes).unwrap_err(),
+                misplaced,
+                "NewSessionTicket: {typ:?}"
+            );
+        }
+
+        // TLS 1.3 CertificateRequest: specified-but-unprocessed extension
+        // types are ignored.
+        if !CertificateRequestExtensions::ALL_EXTENSIONS.contains(&typ) {
+            match CertificateRequestExtensions::UNPROCESSED.contains(&typ) {
+                true => assert!(
+                    CertificateRequestExtensions::read_bytes(&bytes).is_ok(),
+                    "CertificateRequest: {typ:?}"
+                ),
+                false => assert_eq!(
+                    CertificateRequestExtensions::read_bytes(&bytes).unwrap_err(),
+                    misplaced,
+                    "CertificateRequest: {typ:?}"
+                ),
+            }
+        }
+
+        // EncryptedExtensions: likewise.
+        if !EncryptedExtensions::ALL_EXTENSIONS.contains(&typ) {
+            match EncryptedExtensions::UNPROCESSED.contains(&typ) {
+                true => assert!(
+                    EncryptedExtensions::read_bytes(&bytes).is_ok(),
+                    "EncryptedExtensions: {typ:?}"
+                ),
+                false => assert_eq!(
+                    EncryptedExtensions::read_bytes(&bytes).unwrap_err(),
+                    misplaced,
+                    "EncryptedExtensions: {typ:?}"
+                ),
+            }
+        }
+
+        // HelloRetryRequest and Certificate entries reject every extension
+        // type they do not model, recognized or not.
+        if !HelloRetryRequestExtensions::ALL_EXTENSIONS.contains(&typ) {
+            assert_eq!(
+                HelloRetryRequestExtensions::read_bytes(&bytes).unwrap_err(),
+                InvalidMessage::UnknownHelloRetryRequestExtension,
+                "HelloRetryRequest: {typ:?}"
+            );
+        }
+
+        if !CertificateExtensions::ALL_EXTENSIONS.contains(&typ) {
+            assert_eq!(
+                CertificateExtensions::read_bytes(&bytes).unwrap_err(),
+                InvalidMessage::UnknownCertificateExtension,
+                "Certificate: {typ:?}"
+            );
+        }
+
+        // ClientHello: `oid_filters` is the only rejected unmodelled type
+        // (`ech_outer_extensions` is modelled, and rejected after decoding);
+        // everything else is legal in some form of ClientHello.
+        //
+        // The TLS 1.3 ServerHello policy cannot be applied at parse time
+        // (the protocol version is not yet known, and TLS 1.2 requires
+        // leniency); it is enforced in `client::tls13` and covered by
+        // `client::test`.
+        if !ClientExtensions::ALL_EXTENSIONS.contains(&typ) {
+            match typ == ExtensionType::OIDFilters {
+                true => assert_eq!(
+                    ClientExtensions::read_bytes(&bytes).unwrap_err(),
+                    misplaced,
+                    "ClientHello: {typ:?}"
+                ),
+                false => assert!(
+                    ClientExtensions::read_bytes(&bytes).is_ok(),
+                    "ClientHello: {typ:?}"
+                ),
+            }
+        }
+    }
+}
+
+/// Encodes an extension list containing one `typ` extension with an empty body.
+fn empty_extension_list(typ: ExtensionType) -> Vec<u8> {
+    extension_list(typ, &[])
+}
+
+/// Encodes an extension list containing one `typ` extension with `body`.
+fn extension_list(typ: ExtensionType, body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let list = LengthPrefixedBuffer::new(ListLength::U16, &mut bytes);
+        typ.encode(list.buf);
+        let ext_body = LengthPrefixedBuffer::new(ListLength::U16, list.buf);
+        ext_body.buf.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// Every `ExtensionType` value recognized by rustls.
+fn recognized_extension_types() -> impl Iterator<Item = ExtensionType> {
+    (0..=u16::MAX)
+        .map(ExtensionType::from)
+        .filter(ExtensionType::is_recognized)
 }
 
 #[test]
@@ -249,14 +486,14 @@ fn can_round_trip_psk_identity() {
     let psk_id = PresharedKeyIdentity::read(&mut Reader::new(&bytes)).unwrap();
     println!("{psk_id:?}");
     assert_eq!(psk_id.obfuscated_ticket_age, 0x11223344);
-    assert_eq!(psk_id.get_encoding(), bytes.to_vec());
+    assert_eq!(psk_id.encoding(), bytes.to_vec());
 
     let bytes = [0, 5, 0x1, 0x2, 0x3, 0x4, 0x5, 0x11, 0x22, 0x33, 0x44];
     let psk_id = PresharedKeyIdentity::read(&mut Reader::new(&bytes)).unwrap();
     println!("{psk_id:?}");
     assert_eq!(psk_id.identity.bytes(), &[0x1, 0x2, 0x3, 0x4, 0x5]);
     assert_eq!(psk_id.obfuscated_ticket_age, 0x11223344);
-    assert_eq!(psk_id.get_encoding(), bytes.to_vec());
+    assert_eq!(psk_id.encoding(), bytes.to_vec());
 }
 
 #[test]
@@ -272,7 +509,7 @@ fn can_round_trip_psk_offer() {
     assert_eq!(psko.identities[0].obfuscated_ticket_age, 0x11223344);
     assert_eq!(psko.binders.len(), 1);
     assert_eq!(psko.binders[0].as_ref(), &[1, 2, 3]);
-    assert_eq!(psko.get_encoding(), bytes.to_vec());
+    assert_eq!(psko.encoding(), bytes.to_vec());
 }
 
 #[test]
@@ -287,7 +524,22 @@ fn can_round_trip_cert_status_req_for_ocsp() {
 
     let csr = CertificateStatusRequest::read(&mut Reader::new(&bytes)).unwrap();
     println!("{csr:?}");
-    assert_eq!(csr.get_encoding(), bytes.to_vec());
+    assert_eq!(csr.encoding(), bytes.to_vec());
+}
+
+#[test]
+fn refuses_ocsp_status_request_with_empty_responder_id() {
+    // RFC 6066 defines `opaque ResponderID<1..2^16-1>;`, so a zero-length
+    // ResponderID is not a legal encoding. The `status_request` extension body:
+    //   0x01        CertificateStatusType::OCSP
+    //   0x00 0x02   responder_id_list length (2 bytes follow)
+    //   0x00 0x00   one ResponderID, length 0
+    //   0x00 0x00   request_extensions length (0)
+    let bytes = [0x01u8, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(
+        CertificateStatusRequest::read(&mut Reader::new(&bytes)).unwrap_err(),
+        InvalidMessage::IllegalEmptyList("SizedPayload")
+    );
 }
 
 #[test]
@@ -299,7 +551,7 @@ fn can_round_trip_cert_status_req_for_other() {
 
     let csr = CertificateStatusRequest::read(&mut Reader::new(&bytes)).unwrap();
     println!("{csr:?}");
-    assert_eq!(csr.get_encoding(), bytes.to_vec());
+    assert_eq!(csr.encoding(), bytes.to_vec());
 }
 
 #[test]
@@ -332,7 +584,7 @@ fn client_extensions_basics() {
 #[test]
 fn client_extensions_empty() {
     // both sides of empty-encoding branch
-    assert_eq!(ClientExtensions::default().get_encoding(), Vec::<u8>::new());
+    assert_eq!(ClientExtensions::default().encoding(), Vec::<u8>::new());
     assert_eq!(
         ClientExtensions::read_bytes(&[])
             .unwrap()
@@ -346,7 +598,7 @@ fn client_extensions_empty() {
             early_data_request: Some(()),
             ..Default::default()
         }
-        .get_encoding(),
+        .encoding(),
         early_data
     );
     assert_eq!(
@@ -388,41 +640,41 @@ fn client_extensions_ordering() {
 
     let psk_and_ech = ClientExtensions {
         early_data_request: Some(()),
-        extended_master_secret_request: Some(()),
+        extended_main_secret_request: Some(()),
         preshared_key_offer: Some(psk_offer.clone()),
         encrypted_client_hello: Some(EncryptedClientHello::Inner),
         ..Default::default()
     };
 
     let psk_and_ech_with_contiguous = ClientExtensions {
-        contiguous_extensions: vec![ExtensionType::ExtendedMasterSecret],
+        contiguous_extensions: vec![ExtensionType::ExtendedMainSecret],
         ..psk_and_ech.clone()
     };
 
     let ech = ClientExtensions {
         early_data_request: Some(()),
-        extended_master_secret_request: Some(()),
+        extended_main_secret_request: Some(()),
         encrypted_client_hello: Some(EncryptedClientHello::Inner),
         ..Default::default()
     };
 
     let psk = ClientExtensions {
         early_data_request: Some(()),
-        extended_master_secret_request: Some(()),
+        extended_main_secret_request: Some(()),
         preshared_key_offer: Some(psk_offer),
         ..Default::default()
     };
 
     let neither = ClientExtensions {
         early_data_request: Some(()),
-        extended_master_secret_request: Some(()),
+        extended_main_secret_request: Some(()),
         ..Default::default()
     };
 
     fn encoding_with_order(order_seed: u16, exts: &ClientExtensions<'_>) -> Vec<u8> {
         let mut e = exts.clone();
         e.order_seed = order_seed;
-        e.get_encoding()
+        e.encoding()
     }
 
     assert_ne!(
@@ -472,7 +724,7 @@ fn test_truncated_psk_offer() {
         binders: vec![PresharedKeyBinder::from(vec![1, 2, 3])],
     };
 
-    let mut enc = ext.get_encoding();
+    let mut enc = ext.encoding();
     println!("testing {ext:?} enc {enc:?}");
     for l in 0..enc.len() {
         if l == 9 {
@@ -487,7 +739,7 @@ fn test_truncated_psk_offer() {
 #[test]
 fn test_truncated_client_hello_is_detected() {
     let ch = sample_client_hello_payload();
-    let enc = ch.get_encoding();
+    let enc = ch.encoding();
     println!("testing {ch:?} enc {enc:?}");
 
     for l in 0..enc.len() {
@@ -503,7 +755,7 @@ fn test_truncated_client_hello_is_detected() {
 fn test_truncated_client_extension_is_detected() {
     let chp = sample_client_hello_payload();
 
-    let enc = chp.extensions.get_encoding();
+    let enc = chp.extensions.encoding();
     println!("testing enc {enc:?}");
 
     // "outer" truncation, i.e., where the extension-level length is longer than
@@ -517,7 +769,7 @@ fn test_truncated_client_extension_is_detected() {
 fn test_truncated_hello_retry_extension_is_detected() {
     let hrr = sample_hello_retry_request();
 
-    let mut enc = hrr.extensions.get_encoding();
+    let mut enc = hrr.extensions.encoding();
     println!("testing enc {enc:?}");
 
     // "outer" truncation, i.e., where the extension-level length is longer than
@@ -539,7 +791,7 @@ fn test_truncated_hello_retry_extension_is_detected() {
 fn test_truncated_server_extension_is_detected() {
     let shp = sample_server_hello_payload();
 
-    let mut enc = shp.extensions.get_encoding();
+    let mut enc = shp.extensions.encoding();
     println!("testing enc {enc:?}");
 
     // "outer" truncation, i.e., where the extension-level length is longer than
@@ -573,11 +825,11 @@ fn can_clone_all_server_extensions() {
 fn can_round_trip_all_tls12_handshake_payloads() {
     for hm in all_tls12_handshake_payloads().iter() {
         println!("{:?}", hm.0.handshake_type());
-        let bytes = hm.get_encoding();
+        let bytes = hm.encoding();
         let mut rd = Reader::new(&bytes);
         let other = HandshakeMessagePayload::read(&mut rd).unwrap();
         assert!(!rd.any_left());
-        assert_eq!(hm.get_encoding(), other.get_encoding());
+        assert_eq!(hm.encoding(), other.encoding());
 
         println!("{hm:?}");
         println!("{other:?}");
@@ -587,10 +839,10 @@ fn can_round_trip_all_tls12_handshake_payloads() {
 #[test]
 fn can_into_owned_all_tls12_handshake_payloads() {
     for hm in all_tls12_handshake_payloads().drain(..) {
-        let enc = hm.get_encoding();
+        let enc = hm.encoding();
         let debug = format!("{hm:?}");
         let other = hm.into_owned();
-        assert_eq!(enc, other.get_encoding());
+        assert_eq!(enc, other.encoding());
         assert_eq!(debug, format!("{other:?}"));
     }
 }
@@ -598,7 +850,7 @@ fn can_into_owned_all_tls12_handshake_payloads() {
 #[test]
 fn can_detect_truncation_of_all_tls12_handshake_payloads() {
     for hm in all_tls12_handshake_payloads().iter() {
-        let mut enc = hm.get_encoding();
+        let mut enc = hm.encoding();
         println!("test {hm:?} enc {enc:?}");
 
         // outer truncation
@@ -637,13 +889,13 @@ fn can_detect_truncation_of_all_tls12_handshake_payloads() {
 fn can_round_trip_all_tls13_handshake_payloads() {
     for hm in all_tls13_handshake_payloads().iter() {
         println!("{:?}", hm.0.handshake_type());
-        let bytes = hm.get_encoding();
+        let bytes = hm.encoding();
         let mut rd = Reader::new(&bytes);
 
         let other =
             HandshakeMessagePayload::read_version(&mut rd, ProtocolVersion::TLSv1_3).unwrap();
         assert!(!rd.any_left());
-        assert_eq!(hm.get_encoding(), other.get_encoding());
+        assert_eq!(hm.encoding(), other.encoding());
 
         println!("{hm:?}");
         println!("{other:?}");
@@ -653,10 +905,10 @@ fn can_round_trip_all_tls13_handshake_payloads() {
 #[test]
 fn can_into_owned_all_tls13_handshake_payloads() {
     for hm in all_tls13_handshake_payloads().drain(..) {
-        let enc = hm.get_encoding();
+        let enc = hm.encoding();
         let debug = format!("{hm:?}");
         let other = hm.into_owned();
-        assert_eq!(enc, other.get_encoding());
+        assert_eq!(enc, other.encoding());
         assert_eq!(debug, format!("{other:?}"));
     }
 }
@@ -664,7 +916,7 @@ fn can_into_owned_all_tls13_handshake_payloads() {
 #[test]
 fn can_detect_truncation_of_all_tls13_handshake_payloads() {
     for hm in all_tls13_handshake_payloads().iter() {
-        let mut enc = hm.get_encoding();
+        let mut enc = hm.encoding();
         println!("test {hm:?} enc {enc:?}");
 
         // outer truncation
@@ -708,7 +960,7 @@ fn put_u24(u: u32, b: &mut [u8]) {
 fn cannot_read_message_hash_from_network() {
     let mh = HandshakeMessagePayload(HandshakePayload::MessageHash(Payload::new(vec![1, 2, 3])));
     println!("mh {mh:?}");
-    let enc = mh.get_encoding();
+    let enc = mh.encoding();
     assert!(HandshakeMessagePayload::read_bytes(&enc).is_err());
 }
 
@@ -763,7 +1015,7 @@ fn test_decode_config_list() {
     fn assert_config(contents: &EchConfigContents, public_name: impl AsRef<[u8]>, max_len: u8) {
         assert_eq!(contents.maximum_name_length, max_len);
         assert_eq!(
-            contents.public_name,
+            contents.public_name().unwrap(),
             DnsName::try_from(public_name.as_ref()).unwrap()
         );
         assert!(contents.extensions.is_empty());
@@ -866,7 +1118,7 @@ fn rejects_trailing_data_in_v18_echconfig() {
     // version(2) | length(2) | ECHConfigContents(length)
     let mut encoded = get_ech_config(ECHCONFIG_LIST_LOCALHOST)
         .remove(0)
-        .get_encoding();
+        .encoding();
     assert!(matches!(
         EchConfigPayload::read_bytes(&encoded).unwrap(),
         EchConfigPayload::V18(_)
@@ -907,9 +1159,7 @@ fn sample_client_hello_payload() -> ClientHelloPayload {
         cipher_suites: vec![CipherSuite::TLS_PSK_WITH_AES_128_CCM],
         compression_methods: vec![Compression::Null],
         extensions: Box::new(ClientExtensions {
-            server_name: Some(ServerNamePayload::from(
-                &DnsName::try_from("hello").unwrap(),
-            )),
+            server_name: Some(ServerNamePayload::from(DnsName::try_from("hello").unwrap())),
             cookie: Some(SizedPayload::<u16, _>::from(vec![1, 2, 3])),
             signature_schemes: Some(vec![SignatureScheme::ECDSA_NISTP256_SHA256]),
             session_ticket: Some(ClientSessionTicket::Request),
@@ -935,7 +1185,7 @@ fn sample_client_hello_payload() -> ClientHelloPayload {
                     PresharedKeyBinder::from(vec![3, 4, 5]),
                 ],
             }),
-            extended_master_secret_request: Some(()),
+            extended_main_secret_request: Some(()),
             certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
             server_certificate_types: Some(vec![CertificateType::RawPublicKey]),
             client_certificate_types: Some(vec![CertificateType::RawPublicKey]),
@@ -943,7 +1193,6 @@ fn sample_client_hello_payload() -> ClientHelloPayload {
             early_data_request: Some(()),
             certificate_compression_algorithms: Some(vec![CertificateCompressionAlgorithm::Brotli]),
             encrypted_client_hello: Some(EncryptedClientHello::Inner),
-            encrypted_client_hello_outer: Some(vec![ExtensionType::SCT]),
             ..Default::default()
         }),
     }
@@ -969,7 +1218,7 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
             encrypted_client_hello_ack: Some(ServerEncryptedClientHello {
                 retry_configs: vec![],
             }),
-            extended_master_secret_ack: Some(()),
+            extended_main_secret_ack: Some(()),
             certificate_status_request_ack: Some(()),
             selected_version: Some(ProtocolVersion::TLSv1_2),
             transport_parameters: Some(Payload::new(vec![1, 2, 3])),
@@ -1174,8 +1423,20 @@ fn sample_new_session_ticket_payload_tls13() -> NewSessionTicketPayloadTls13 {
     }
 }
 
-fn sample_encrypted_extensions() -> Box<ServerExtensions<'static>> {
-    sample_server_hello_payload().extensions
+fn sample_encrypted_extensions() -> Box<EncryptedExtensions<'static>> {
+    Box::new(EncryptedExtensions {
+        server_name_ack: Some(()),
+        selected_protocol: Some(SingleProtocolName::new(ApplicationProtocol::from(vec![0]))),
+        client_certificate_type: Some(CertificateType::RawPublicKey),
+        server_certificate_type: Some(CertificateType::RawPublicKey),
+        transport_parameters: Some(Payload::new(vec![1, 2, 3])),
+        early_data_ack: Some(()),
+        ticket_request: Some(ServerTicketRequestHint { expected_count: 2 }),
+        encrypted_client_hello_ack: Some(ServerEncryptedClientHello {
+            retry_configs: vec![],
+        }),
+        unknown_extensions: Default::default(),
+    })
 }
 
 fn sample_certificate_status() -> CertificateStatus<'static> {

@@ -7,6 +7,16 @@ This is a **fork** of [rustls/rustls](https://github.com/rustls/rustls) for inte
 It is **not** stock rustls. Upstream deliberately rejects these suites
 (see `rustls/src/manual/tlsvulns.rs`).
 
+## Upstream sync
+
+Merged upstream `rustls/rustls` `main` through **2026-12-11** (641 commits since
+`dev.1`), including the 0.24 external-buffering/`Connection` API and the
+`RecordEncrypter`/`RecordDecrypter` refactor.
+
+Upstream dropped the in-tree `rustls-ring` provider; this fork keeps its own copy
+in `rustls-ring/` because the legacy suites and static-RSA key-decryption hook
+live there. All other provider changes follow upstream.
+
 ## Security warning
 
 Static RSA has **no forward secrecy**. CBC MAC-then-encrypt has a long history of

@@ -1,5 +1,3 @@
-use std::fs::File;
-
 use rustls::crypto::hpke::{
     Hpke, HpkeAead, HpkeKdf, HpkeKem, HpkePrivateKey, HpkePublicKey, HpkeSuite,
     HpkeSymmetricCipherSuite,
@@ -8,7 +6,7 @@ use serde::Deserialize;
 
 /// Confirm open/seal operations work using the test vectors from [RFC 9180 Appendix A].
 ///
-/// [RFC 9180 Appendix A]: https://www.rfc-editor.org/rfc/rfc9180#TestVectors
+/// [RFC 9180 Appendix A]: https://www.rfc-editor.org/info/rfc9180#TestVectors
 #[test]
 fn check_test_vectors() {
     for (idx, vec) in test_vectors().into_iter().enumerate() {
@@ -97,8 +95,8 @@ impl TestVector {
 }
 
 fn test_vectors() -> Vec<TestVector> {
-    serde_json::from_reader(
-        &mut File::open("tests/rfc-9180-test-vectors.json")
+    serde_json::from_slice(
+        &std::fs::read("tests/rfc-9180-test-vectors.json")
             .expect("failed to open test vectors data file"),
     )
     .expect("failed to deserialize test vectors")

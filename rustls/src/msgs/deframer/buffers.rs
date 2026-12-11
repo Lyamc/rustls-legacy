@@ -18,11 +18,6 @@ impl<'b> Coalescer<'b> {
         debug_assert!(self.slice.get(to.clone()).is_some());
         self.slice.copy_within(from, to.start);
     }
-
-    #[inline]
-    pub(crate) fn delocator(self) -> Delocator<'b> {
-        Delocator::new(self.slice)
-    }
 }
 
 /// Conversion from a `Range` offset to the original slice.
@@ -46,7 +41,6 @@ impl<'b> Delocator<'b> {
 
 /// Conversion from a slice within a larger buffer into
 /// a `Range` offset within.
-#[derive(Debug)]
 pub(crate) struct Locator {
     bounds: Range<*const u8>,
 }

@@ -1,11 +1,10 @@
 [package]
 name = "rustls-aws-lc-rs"
-version = "0.1.0-dev.1"
+version = "0.24.0-dev.3"
 edition.workspace = true
 rust-version = "1.85"
 license = "Apache-2.0 OR ISC OR MIT"
 description = "An aws-lc-based crypto provider for rustls."
-homepage = "https://github.com/rustls/rustls"
 repository = "https://github.com/rustls/rustls"
 categories = ["network-programming", "cryptography"]
 autobenches = false
@@ -14,23 +13,32 @@ autobenches = false
 default = ["aws-lc-sys", "std"]
 aws-lc-sys = ["aws-lc-rs/aws-lc-sys"]
 fips = ["aws-lc-rs/fips"]
-std = []
+std = ["rustls/std"]
 # FORK: enable rustls legacy TLS 1.2 (static RSA / CBC) support.
 legacy-tls12 = ["rustls/legacy-tls12"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, features = ["prebuilt-nasm"] }
 pki-types = { workspace = true }
-rustls = { path = "../rustls", version = "0.24.0-dev.1", default-features = false }
+rustls = { path = "../rustls", version = "0.24.0-dev.3", default-features = false }
 subtle = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 bencher = { workspace = true }
+criterion = { workspace = true }
 hex = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 rustls-test = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing-subscriber = { workspace = true }
+webpki-roots = { workspace = true }
+
+[[bench]]
+name = "benchmarks"
+path = "benches/benchmarks.rs"
+harness = false
 
 [lints]
 workspace = true

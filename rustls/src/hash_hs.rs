@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::crypto::{HashAlgorithm, hash};
+use crate::crypto::hash;
 use crate::msgs::{Codec, HandshakeAlignedProof, HandshakeMessagePayload, Message, MessagePayload};
 
 /// Early stage buffering of handshake payloads.
@@ -131,7 +131,7 @@ impl HandshakeHash {
             HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
 
         HandshakeHashBuffer {
-            buffer: old_handshake_hash_msg.get_encoding(),
+            buffer: old_handshake_hash_msg.encoding(),
             client_auth_enabled: self.client_auth.is_some(),
         }
     }
@@ -147,7 +147,7 @@ impl HandshakeHash {
         let old_handshake_hash_msg =
             HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
 
-        self.add_raw(&old_handshake_hash_msg.get_encoding());
+        self.add_raw(&old_handshake_hash_msg.encoding());
     }
 
     /// Get the current hash value.
@@ -160,11 +160,6 @@ impl HandshakeHash {
     /// to empty.
     pub(crate) fn take_handshake_buf(&mut self) -> Option<Vec<u8>> {
         self.client_auth.take()
-    }
-
-    /// The hashing algorithm
-    pub(crate) fn algorithm(&self) -> HashAlgorithm {
-        self.provider.algorithm()
     }
 }
 
@@ -181,7 +176,7 @@ impl Clone for HandshakeHash {
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod tests {
     use super::*;
-    use crate::crypto::cipher::Payload;
+    use crate::crypto::cipher::{EncodableVersion, Payload};
     use crate::crypto::test_provider::SHA256;
     use crate::enums::ProtocolVersion;
     use crate::msgs::{HandshakeMessagePayload, HandshakePayload};
@@ -206,19 +201,19 @@ mod tests {
     fn hashes_message_types() {
         // handshake protocol encoding of 0x0e 00 00 00
         let server_hello_done_message = Message {
-            version: ProtocolVersion::TLSv1_2,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
             payload: MessagePayload::handshake(HandshakeMessagePayload(
                 HandshakePayload::ServerHelloDone,
             )),
         };
 
         let app_data_ignored = Message {
-            version: ProtocolVersion::TLSv1_3,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
             payload: MessagePayload::ApplicationData(Payload::Borrowed(b"hello")),
         };
 
         let end_of_early_data_flight = Message {
-            version: ProtocolVersion::TLSv1_3,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
             payload: MessagePayload::HandshakeFlight(Payload::Borrowed(b"\x05\x00\x00\x00")),
         };
 

@@ -82,7 +82,10 @@ impl rustls::crypto::RsaPremasterDecrypt for RsaPremasterKey {
         use ::rsa::Pkcs1v15Encrypt;
         use ring::rand::{SecureRandom, SystemRandom};
 
-        match self.0.decrypt(Pkcs1v15Encrypt, ciphertext) {
+        match self
+            .0
+            .decrypt(Pkcs1v15Encrypt, ciphertext)
+        {
             Ok(pms) if pms.len() == 48 => {
                 let mut out = [0u8; 48];
                 out.copy_from_slice(&pms);
@@ -102,8 +105,7 @@ impl rustls::crypto::RsaPremasterDecrypt for RsaPremasterKey {
 impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
     type Error = Error;
 
-    /// Make a new `RsaSigningKey` from a DER encoding, in either
-    /// PKCS#1 or PKCS#8 format.
+    /// Make a new [`RsaSigningKey`] from a DER encoding, in either PKCS#1 or PKCS#8 format.
     fn try_from(der: &PrivateKeyDer<'_>) -> Result<Self, Self::Error> {
         let key_pair = match der {
             PrivateKeyDer::Pkcs1(pkcs1) => RsaKeyPair::from_der(pkcs1.secret_pkcs1_der()),
@@ -123,14 +125,14 @@ impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
             use ::rsa::pkcs1::DecodeRsaPrivateKey;
             use ::rsa::pkcs8::DecodePrivateKey;
             let k = match der {
-                PrivateKeyDer::Pkcs1(pkcs1) => ::rsa::RsaPrivateKey::from_pkcs1_der(
-                    pkcs1.secret_pkcs1_der(),
-                )
-                .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?,
-                PrivateKeyDer::Pkcs8(pkcs8) => ::rsa::RsaPrivateKey::from_pkcs8_der(
-                    pkcs8.secret_pkcs8_der(),
-                )
-                .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?,
+                PrivateKeyDer::Pkcs1(pkcs1) => {
+                    ::rsa::RsaPrivateKey::from_pkcs1_der(pkcs1.secret_pkcs1_der())
+                        .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?
+                }
+                PrivateKeyDer::Pkcs8(pkcs8) => {
+                    ::rsa::RsaPrivateKey::from_pkcs8_der(pkcs8.secret_pkcs8_der())
+                        .map_err(|e| Error::General(format!("RSA decrypt key parse: {e}")))?
+                }
                 _ => unreachable!(),
             };
             Arc::new(RsaPremasterKey(k))

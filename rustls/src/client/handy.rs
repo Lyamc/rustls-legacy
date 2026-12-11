@@ -6,7 +6,7 @@ use crate::crypto::SelectedCredential;
 use crate::crypto::kx::NamedGroup;
 use crate::enums::CertificateType;
 
-/// An implementer of `ClientSessionStore` which does nothing.
+/// An implementer of [`ClientSessionStore`] which does nothing.
 #[derive(Debug)]
 pub(super) struct NoClientSessionStorage;
 
@@ -32,6 +32,7 @@ impl ClientSessionStore for NoClientSessionStorage {
     }
 }
 
+#[cfg(feature = "std")]
 mod cache {
     use alloc::collections::VecDeque;
     use core::fmt;
@@ -73,9 +74,18 @@ mod cache {
     }
 
     impl ClientSessionMemoryCache {
-        /// Make a new ClientSessionMemoryCache.  `size` is the
-        /// maximum number of stored sessions.
+        /// Make a new `ClientSessionMemoryCache`.
+        ///
+        /// `size` determines the maximum number of servers to remember:
+        /// `size` divided by `MAX_TLS13_TICKETS_PER_SERVER` (8), rounded
+        /// up. Each server keeps up to 8 TLS 1.3 tickets. When the maximum
+        /// is reached, the server that was added first is evicted.
+        ///
+        /// For example, `new(100)` remembers up to 13 servers. Any `size`
+        /// from 1 to 8 remembers one server, and a `size` of 0 remembers
+        /// none.
         pub fn new(size: usize) -> Self {
+            // Round up so that any non-zero size holds at least one server.
             let max_servers = size.saturating_add(MAX_TLS13_TICKETS_PER_SERVER - 1)
                 / MAX_TLS13_TICKETS_PER_SERVER;
             Self {
@@ -153,6 +163,7 @@ mod cache {
     }
 }
 
+#[cfg(feature = "std")]
 pub use cache::ClientSessionMemoryCache;
 
 #[derive(Debug)]
@@ -177,7 +188,7 @@ mod tests {
 
     use pki_types::{CertificateDer, ServerName, UnixTime};
 
-    use super::NoClientSessionStorage;
+    use super::{ClientSessionMemoryCache, NoClientSessionStorage};
     use crate::client::{
         ClientSessionKey, ClientSessionStore, Tls12Session, Tls13ClientSessionInput, Tls13Session,
     };
@@ -189,15 +200,13 @@ mod tests {
         NewSessionTicketExtensions, NewSessionTicketPayloadTls13, SessionId, SizedPayload,
     };
     use crate::sync::Arc;
+    use crate::tls13::Tls13ProtocolSuite;
+    use crate::verify::VerifiedIdentity;
 
     #[test]
     fn test_noclientsessionstorage_does_nothing() {
         let c = NoClientSessionStorage {};
-        let server_name = ServerName::try_from("example.com").unwrap();
-        let key = ClientSessionKey {
-            config_hash: Default::default(),
-            server_name,
-        };
+        let key = session_key("example.com");
         let now = UnixTime::now();
 
         c.set_kx_hint(key.clone(), NamedGroup::X25519);
@@ -211,10 +220,13 @@ mod tests {
                     SessionId::empty(),
                     Arc::new(SizedPayload::empty()),
                     &[0u8; 48],
-                    Identity::X509(CertificateIdentity {
-                        end_entity: CertificateDer::from(&[][..]),
-                        intermediates: Vec::new(),
-                    }),
+                    VerifiedIdentity::assertion(
+                        Identity::X509(CertificateIdentity {
+                            end_entity: CertificateDer::from(&[][..]),
+                            intermediates: Vec::new(),
+                        }),
+                        None,
+                    ),
                     now,
                     Duration::ZERO,
                     true,
@@ -224,31 +236,81 @@ mod tests {
             c.remove_tls12_session(&key);
         }
 
-        c.insert_tls13_ticket(
-            key.clone(),
-            Tls13Session::new(
-                &NewSessionTicketPayloadTls13 {
-                    lifetime: Duration::ZERO,
-                    age_add: 0,
-                    nonce: SizedPayload::empty(),
-                    ticket: Arc::new(SizedPayload::empty()),
-                    extensions: NewSessionTicketExtensions {
-                        max_early_data_size: None,
-                    },
+        c.insert_tls13_ticket(key.clone(), tls13_session(now));
+        assert!(c.take_tls13_ticket(&key).is_none());
+    }
+
+    /// For each `size` from 1 to 8, the cache keeps one server's key
+    /// exchange hint and TLS 1.3 ticket.
+    #[test]
+    fn test_clientsessionmemorycache_small_sizes_retain_server() {
+        for size in 1..=8 {
+            let c = ClientSessionMemoryCache::new(size);
+            let key = session_key("example.com");
+
+            c.set_kx_hint(key.clone(), NamedGroup::X25519);
+            assert_eq!(c.kx_hint(&key), Some(NamedGroup::X25519), "size {size}");
+
+            c.insert_tls13_ticket(key.clone(), tls13_session(UnixTime::now()));
+            assert!(c.take_tls13_ticket(&key).is_some(), "size {size}");
+        }
+    }
+
+    /// A cache of size 9 remembers two servers: after three servers are
+    /// added, the first is evicted and the other two remain.
+    #[test]
+    fn test_clientsessionmemorycache_evicts_oldest_server() {
+        let c = ClientSessionMemoryCache::new(9);
+        let first = session_key("first.example.com");
+        let second = session_key("second.example.com");
+        let third = session_key("third.example.com");
+
+        c.set_kx_hint(first.clone(), NamedGroup::X25519);
+        c.set_kx_hint(second.clone(), NamedGroup::X25519);
+        c.set_kx_hint(third.clone(), NamedGroup::X25519);
+
+        assert_eq!(c.kx_hint(&first), None);
+        assert_eq!(c.kx_hint(&second), Some(NamedGroup::X25519));
+        assert_eq!(c.kx_hint(&third), Some(NamedGroup::X25519));
+    }
+
+    /// Test helper: builds a cache key for `name` with a fixed (all-zero)
+    /// config hash, so keys differ only by server name.
+    fn session_key(name: &'static str) -> ClientSessionKey<'static> {
+        ClientSessionKey {
+            config_hash: Default::default(),
+            server_name: ServerName::try_from(name).unwrap(),
+        }
+    }
+
+    /// Test helper: builds a placeholder TLS 1.3 ticket. Its contents are
+    /// empty or dummy values; the tests only check whether the cache
+    /// keeps it.
+    fn tls13_session(now: UnixTime) -> Tls13Session {
+        Tls13Session::new(
+            &NewSessionTicketPayloadTls13 {
+                lifetime: Duration::ZERO,
+                age_add: 0,
+                nonce: SizedPayload::empty(),
+                ticket: Arc::new(SizedPayload::empty()),
+                extensions: NewSessionTicketExtensions {
+                    max_early_data_size: None,
                 },
-                Tls13ClientSessionInput {
-                    suite: tls13_suite(CipherSuite(0xff13), &TEST_PROVIDER),
-                    peer_identity: Identity::X509(CertificateIdentity {
+            },
+            Tls13ClientSessionInput {
+                suite: Tls13ProtocolSuite::Tcp(tls13_suite(CipherSuite(0xff13), &TEST_PROVIDER)),
+                peer_identity: VerifiedIdentity::assertion(
+                    Identity::X509(CertificateIdentity {
                         end_entity: CertificateDer::from(&[][..]),
                         intermediates: Vec::new(),
                     }),
-                    quic_params: None,
-                },
-                &[],
-                now,
-            ),
-        );
-
-        assert!(c.take_tls13_ticket(&key).is_none());
+                    None,
+                ),
+                quic_params: None,
+                alpn: None,
+            },
+            &[],
+            now,
+        )
     }
 }

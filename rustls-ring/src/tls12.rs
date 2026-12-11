@@ -1,11 +1,12 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use pki_types::FipsStatus;
 use ring::aead;
 use rustls::crypto::cipher::{
-    AeadKey, EncodedMessage, EncryptBuffer, InboundOpaque, Iv, KeyBlockShape, MessageDecrypter,
-    MessageEncrypter, NONCE_LEN, Nonce, OutboundPlain, Tls12AeadAlgorithm,
-    UnsupportedOperationError, make_tls12_aad,
+    AeadKey, InboundOpaque, Iv, KeyBlockShape, NONCE_LEN, Nonce, OutboundPlain, Record,
+    RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, UnsupportedOperationError,
+    encode_record_header, make_tls12_aad,
 };
 use rustls::crypto::kx::KeyExchangeAlgorithm;
 use rustls::crypto::tls12::PrfUsingHmac;
@@ -13,6 +14,34 @@ use rustls::crypto::{CipherSuite, SignatureScheme};
 use rustls::error::Error;
 use rustls::version::TLS12_VERSION;
 use rustls::{CipherSuiteCommon, ConnectionTrafficSecrets, Tls12CipherSuite};
+
+/// The TLS1.2 cipher suite configuration that an application should use by default.
+///
+/// This will be [`ALL_TLS12_CIPHER_SUITES`] sans any supported cipher suites that
+/// shouldn't be enabled by most applications.
+pub static DEFAULT_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = ALL_TLS12_CIPHER_SUITES;
+
+/// A list of all the TLS1.2 cipher suites supported by the rustls *ring* provider.
+pub static ALL_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
+    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+/// Legacy TLS 1.2 static-RSA + CBC suites (`legacy-tls12` feature).
+///
+/// **Not secure by modern standards** (no forward secrecy; CBC). Use only on
+/// dedicated listeners for older embedded clients.
+#[cfg(feature = "legacy-tls12")]
+pub static LEGACY_TLS12_CIPHER_SUITES: &[&Tls12CipherSuite] = &[
+    TLS_RSA_WITH_AES_256_CBC_SHA256,
+    TLS_RSA_WITH_AES_128_CBC_SHA256,
+    TLS_RSA_WITH_AES_256_CBC_SHA,
+    TLS_RSA_WITH_AES_128_CBC_SHA,
+];
 
 /// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256.
 pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: &Tls12CipherSuite = &Tls12CipherSuite {
@@ -112,8 +141,8 @@ pub static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: &Tls12CipherSuite = &Tls12Ci
 
 /// Legacy static-RSA + AES-256-CBC-SHA256 (`0x003d`). Requires `legacy-tls12`.
 ///
-/// Not included in [`crate::DEFAULT_TLS12_CIPHER_SUITES`]. Use
-/// [`crate::LEGACY_TLS12_CIPHER_SUITES`] for dedicated legacy listeners.
+/// Not included in [`DEFAULT_TLS12_CIPHER_SUITES`]. Use
+/// [`LEGACY_TLS12_CIPHER_SUITES`] for dedicated legacy listeners.
 #[cfg(feature = "legacy-tls12")]
 pub static TLS_RSA_WITH_AES_256_CBC_SHA256: &Tls12CipherSuite = &Tls12CipherSuite {
     common: CipherSuiteCommon {
@@ -200,11 +229,11 @@ pub(crate) static AES256_GCM: GcmAlgorithm = GcmAlgorithm(&aead::AES_256_GCM);
 pub(crate) struct GcmAlgorithm(&'static aead::Algorithm);
 
 impl Tls12AeadAlgorithm for GcmAlgorithm {
-    fn decrypter(&self, dec_key: AeadKey, dec_iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, dec_key: AeadKey, dec_iv: &[u8]) -> Box<dyn RecordDecrypter> {
         let dec_key =
             aead::LessSafeKey::new(aead::UnboundKey::new(self.0, dec_key.as_ref()).unwrap());
 
-        let mut ret = GcmMessageDecrypter {
+        let mut ret = GcmRecordDecrypter {
             dec_key,
             dec_salt: [0u8; 4],
         };
@@ -219,11 +248,11 @@ impl Tls12AeadAlgorithm for GcmAlgorithm {
         enc_key: AeadKey,
         write_iv: &[u8],
         explicit: &[u8],
-    ) -> Box<dyn MessageEncrypter> {
+    ) -> Box<dyn RecordEncrypter> {
         let enc_key =
             aead::LessSafeKey::new(aead::UnboundKey::new(self.0, enc_key.as_ref()).unwrap());
         let iv = gcm_iv(write_iv, explicit);
-        Box::new(GcmMessageEncrypter { enc_key, iv })
+        Box::new(GcmRecordEncrypter { enc_key, iv })
     }
 
     fn key_block_shape(&self) -> KeyBlockShape {
@@ -257,21 +286,21 @@ impl Tls12AeadAlgorithm for GcmAlgorithm {
 pub(crate) struct ChaCha20Poly1305;
 
 impl Tls12AeadAlgorithm for ChaCha20Poly1305 {
-    fn decrypter(&self, dec_key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, dec_key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
         let dec_key = aead::LessSafeKey::new(
             aead::UnboundKey::new(&aead::CHACHA20_POLY1305, dec_key.as_ref()).unwrap(),
         );
-        Box::new(ChaCha20Poly1305MessageDecrypter {
+        Box::new(ChaCha20Poly1305RecordDecrypter {
             dec_key,
             dec_offset: Iv::new(iv).expect("IV length validated by key_block_shape"),
         })
     }
 
-    fn encrypter(&self, enc_key: AeadKey, enc_iv: &[u8], _: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, enc_key: AeadKey, enc_iv: &[u8], _: &[u8]) -> Box<dyn RecordEncrypter> {
         let enc_key = aead::LessSafeKey::new(
             aead::UnboundKey::new(&aead::CHACHA20_POLY1305, enc_key.as_ref()).unwrap(),
         );
-        Box::new(ChaCha20Poly1305MessageEncrypter {
+        Box::new(ChaCha20Poly1305RecordEncrypter {
             enc_key,
             enc_offset: Iv::new(enc_iv).expect("IV length validated by key_block_shape"),
         })
@@ -305,14 +334,14 @@ impl Tls12AeadAlgorithm for ChaCha20Poly1305 {
     }
 }
 
-/// A `MessageEncrypter` for AES-GCM AEAD ciphersuites. TLS 1.2 only.
-struct GcmMessageEncrypter {
+/// A `RecordEncrypter` for AES-GCM AEAD ciphersuites. TLS 1.2 only.
+struct GcmRecordEncrypter {
     enc_key: aead::LessSafeKey,
     iv: Iv,
 }
 
-/// A `MessageDecrypter` for AES-GCM AEAD ciphersuites.  TLS1.2 only.
-struct GcmMessageDecrypter {
+/// A `RecordDecrypter` for AES-GCM AEAD ciphersuites.  TLS1.2 only.
+struct GcmRecordDecrypter {
     dec_key: aead::LessSafeKey,
     dec_salt: [u8; 4],
 }
@@ -320,13 +349,13 @@ struct GcmMessageDecrypter {
 const GCM_EXPLICIT_NONCE_LEN: usize = 8;
 const GCM_OVERHEAD: usize = GCM_EXPLICIT_NONCE_LEN + 16;
 
-impl MessageDecrypter for GcmMessageDecrypter {
+impl RecordDecrypter for GcmRecordDecrypter {
     fn decrypt<'a>(
         &mut self,
-        mut msg: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &msg.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &record.payload;
         if payload.len() < GCM_OVERHEAD {
             return Err(Error::DecryptError);
         }
@@ -340,56 +369,52 @@ impl MessageDecrypter for GcmMessageDecrypter {
 
         let aad = aead::Aad::from(make_tls12_aad(
             seq,
-            msg.typ,
-            msg.version,
+            record.typ,
+            record.version.version(),
             payload.len() - GCM_OVERHEAD,
         ));
 
-        let payload = &mut msg.payload;
+        let payload = &mut record.payload;
         let plain_len = self
             .dec_key
             .open_within(nonce, aad, payload, GCM_EXPLICIT_NONCE_LEN..)
             .map_err(|_| Error::DecryptError)?
             .len();
 
-        if plain_len > MAX_FRAGMENT_LEN {
-            return Err(Error::PeerSentOversizedRecord);
-        }
-
         payload.truncate(plain_len);
-        Ok(msg.into_plain_message())
+        Ok(record.into_plain_record())
     }
 }
 
-impl MessageEncrypter for GcmMessageEncrypter {
-    fn encrypt<'a>(
+impl RecordEncrypter for GcmRecordEncrypter {
+    fn encrypt(
         &mut self,
-        msg: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        let header = encode_record_header(record.typ, record.version, total_len as u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
 
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).to_array()?);
-        let aad = aead::Aad::from(make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len()));
-        payload.extend_from_slice(&nonce.as_ref()[4..]);
-        payload.extend_from_chunks(&msg.payload);
+        let aad = aead::Aad::from(make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.encode(),
+            record.payload.len(),
+        ));
+        out.extend_from_slice(&nonce.as_ref()[4..]);
+        let start = out.len();
+        record.payload.copy_to_vec(out);
 
-        match self.enc_key.seal_in_place_separate_tag(
-            nonce,
-            aad,
-            &mut payload.as_mut()[GCM_EXPLICIT_NONCE_LEN..],
-        ) {
-            Ok(tag) => payload.extend_from_slice(tag.as_ref()),
-            Err(_) => return Err(Error::EncryptError),
-        }
-
-        Ok(EncodedMessage {
-            typ: msg.typ,
-            version: msg.version,
-            payload: payload.into_written(),
-        })
+        let tag = self
+            .enc_key
+            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .map_err(|_| Error::EncryptError)?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -397,31 +422,31 @@ impl MessageEncrypter for GcmMessageEncrypter {
     }
 }
 
-/// The RFC7905/RFC7539 ChaCha20Poly1305 construction.
+/// The RFC 7905/RFC 7539 ChaCha20Poly1305 construction.
 /// This implementation does the AAD construction required in TLS1.2.
-/// TLS1.3 uses `TLS13MessageEncrypter`.
-struct ChaCha20Poly1305MessageEncrypter {
+/// TLS1.3 uses `Tls13RecordEncrypter`.
+struct ChaCha20Poly1305RecordEncrypter {
     enc_key: aead::LessSafeKey,
     enc_offset: Iv,
 }
 
-/// The RFC7905/RFC7539 ChaCha20Poly1305 construction.
+/// The RFC 7905/RFC 7539 ChaCha20Poly1305 construction.
 /// This implementation does the AAD construction required in TLS1.2.
-/// TLS1.3 uses `TLS13MessageDecrypter`.
-struct ChaCha20Poly1305MessageDecrypter {
+/// TLS1.3 uses `Tls13RecordDecrypter`.
+struct ChaCha20Poly1305RecordDecrypter {
     dec_key: aead::LessSafeKey,
     dec_offset: Iv,
 }
 
 const CHACHAPOLY1305_OVERHEAD: usize = 16;
 
-impl MessageDecrypter for ChaCha20Poly1305MessageDecrypter {
+impl RecordDecrypter for ChaCha20Poly1305RecordDecrypter {
     fn decrypt<'a>(
         &mut self,
-        mut msg: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &msg.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &record.payload;
 
         if payload.len() < CHACHAPOLY1305_OVERHEAD {
             return Err(Error::DecryptError);
@@ -431,55 +456,52 @@ impl MessageDecrypter for ChaCha20Poly1305MessageDecrypter {
             aead::Nonce::assume_unique_for_key(Nonce::new(&self.dec_offset, seq).to_array()?);
         let aad = aead::Aad::from(make_tls12_aad(
             seq,
-            msg.typ,
-            msg.version,
+            record.typ,
+            record.version.version(),
             payload.len() - CHACHAPOLY1305_OVERHEAD,
         ));
 
-        let payload = &mut msg.payload;
+        let payload = &mut record.payload;
         let plain_len = self
             .dec_key
             .open_in_place(nonce, aad, payload)
             .map_err(|_| Error::DecryptError)?
             .len();
 
-        if plain_len > MAX_FRAGMENT_LEN {
-            return Err(Error::PeerSentOversizedRecord);
-        }
-
         payload.truncate(plain_len);
-        Ok(msg.into_plain_message())
+        Ok(record.into_plain_record())
     }
 }
 
-impl MessageEncrypter for ChaCha20Poly1305MessageEncrypter {
-    fn encrypt<'a>(
+impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
+    fn encrypt(
         &mut self,
-        msg: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        let header = encode_record_header(record.typ, record.version, total_len as u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
 
         let nonce =
             aead::Nonce::assume_unique_for_key(Nonce::new(&self.enc_offset, seq).to_array()?);
-        let aad = aead::Aad::from(make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len()));
-        payload.extend_from_chunks(&msg.payload);
+        let aad = aead::Aad::from(make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.encode(),
+            record.payload.len(),
+        ));
+        let start = out.len();
+        record.payload.copy_to_vec(out);
 
-        match self
+        let tag = self
             .enc_key
-            .seal_in_place_separate_tag(nonce, aad, payload.as_mut())
-        {
-            Ok(tag) => payload.extend_from_slice(tag.as_ref()),
-            Err(_) => return Err(Error::EncryptError),
-        }
-
-        Ok(EncodedMessage {
-            typ: msg.typ,
-            version: msg.version,
-            payload: payload.into_written(),
-        })
+            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .map_err(|_| Error::EncryptError)?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -504,8 +526,6 @@ fn gcm_iv(write_iv: &[u8], explicit: &[u8]) -> Iv {
 
     Iv::new(&iv).expect("IV length is NONCE_LEN, which is within MAX_LEN")
 }
-
-const MAX_FRAGMENT_LEN: usize = 16384;
 
 #[cfg(test)]
 mod tests {

@@ -4,24 +4,24 @@
     clippy::std_instead_of_core
 )]
 
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 
+use pki_types::DnsName;
+use rustls::client::EchStatus;
+use rustls::crypto::cipher::OutboundPlain;
 use rustls::error::{AlertDescription, ApiMisuse, InvalidMessage};
-use rustls::split::{ReceiveTraffic, ReceiveTrafficState, SplitConnection, WrittenInto};
-use rustls::{Connection, Error, SideData, SliceInput, VecInput};
-use rustls_test::{KeyType, do_handshake, make_pair};
+use rustls::server::ServerSide;
+use rustls::split::{ReceiveTraffic, ReceiveTrafficState, SplitConnection};
+use rustls::{Error, SideData, SliceInput};
+use rustls_test::{
+    KeyType, make_client_config, make_pair, make_pair_for_configs, make_server_config,
+};
 
 #[test]
 fn split_pairwise() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     let client_split = client.split().unwrap();
     println!("{client_split:?}");
@@ -29,13 +29,18 @@ fn split_pairwise() {
     let SplitConnection {
         send: mut client_send,
         receive: mut client_recv,
-        outputs: client_outputs,
+        outputs: mut client_outputs,
+        side_outputs: client_side_outputs,
     } = client_split;
     let SplitConnection {
         send: mut server_send,
         receive: mut server_recv,
-        outputs: server_outputs,
+        outputs: mut server_outputs,
+        side_outputs: server_side_outputs,
     } = server.split().unwrap();
+
+    println!("{client_side_outputs:?}");
+    println!("{server_side_outputs:?}");
 
     assert_eq!(
         client_outputs.alpn_protocol(),
@@ -61,11 +66,43 @@ fn split_pairwise() {
             .negotiated_key_exchange_group()
             .map(|kxg| kxg.name()),
     );
+    assert_eq!(
+        client_outputs
+            .exporter()
+            .unwrap()
+            .derive(b"label", Some(b"context"), [0u8; 32])
+            .unwrap(),
+        server_outputs
+            .exporter()
+            .unwrap()
+            .derive(b"label", Some(b"context"), [0u8; 32])
+            .unwrap(),
+    );
+    assert_eq!(
+        client_outputs.exporter().unwrap_err(),
+        ApiMisuse::ExporterNotAvailable.into()
+    );
+    assert_eq!(
+        server_outputs.exporter().unwrap_err(),
+        ApiMisuse::ExporterNotAvailable.into()
+    );
 
-    let flight = client_send.write(b"client to server".as_slice().into());
+    assert_eq!(client_side_outputs.ech_status(), EchStatus::NotOffered);
+    assert!(!client_side_outputs.is_early_data_accepted());
+
+    assert_eq!(server_side_outputs.received_resumption_data(), None);
+    assert_eq!(
+        server_side_outputs.server_name(),
+        Some(&DnsName::try_from("localhost").unwrap())
+    );
+
+    let mut flight = Vec::new();
+    client_send
+        .write(b"client to server".as_slice().into(), &mut flight)
+        .unwrap();
     server_recv = check_receive_all(
         server_recv,
-        single(flight),
+        flight,
         ExpectData {
             expected: b"client to server",
             then: ExpectReadMore,
@@ -73,10 +110,13 @@ fn split_pairwise() {
     )
     .unwrap();
 
-    let flight = server_send.write(b"server to client".as_slice().into());
+    let mut flight = Vec::new();
+    server_send
+        .write(b"server to client".as_slice().into(), &mut flight)
+        .unwrap();
     client_recv = check_receive_all(
         client_recv,
-        single(flight),
+        flight,
         ExpectData {
             expected: b"server to client",
             then: ExpectReadMore,
@@ -84,35 +124,64 @@ fn split_pairwise() {
     )
     .unwrap();
 
-    check_receive_all(server_recv, single(client_send.close()), ExpectCloseNotify);
-    check_receive_all(client_recv, single(server_send.close()), ExpectCloseNotify);
+    let mut flight = Vec::new();
+    client_send.close(&mut flight).unwrap();
+    check_receive_all(server_recv, flight, ExpectCloseNotify);
+    let mut flight = Vec::new();
+    server_send.close(&mut flight).unwrap();
+    check_receive_all(client_recv, flight, ExpectCloseNotify);
+}
+
+#[test]
+fn split_sender_refuses_data_after_close_notify() {
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
+
+    client
+        .send_close_notify(&mut buf.client_output)
+        .unwrap();
+    let SplitConnection {
+        send: mut client_send,
+        ..
+    } = client.split().unwrap();
+
+    let mut flight = Vec::new();
+    assert_eq!(
+        client_send.write(b"data".as_slice().into(), &mut flight),
+        Err(ApiMisuse::WriteAfterSendPathClosed.into())
+    );
+    assert!(flight.is_empty());
+
+    // Flushing pending data is still possible.
+    client_send
+        .write(OutboundPlain::new_empty(), &mut flight)
+        .unwrap();
 }
 
 #[test]
 fn split_incremental() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     let SplitConnection {
         send: mut client_send,
         receive: _,
         outputs: _,
+        side_outputs: _,
     } = client.split().unwrap();
     let SplitConnection {
         send: _,
         receive: mut server_recv,
         outputs: _,
+        side_outputs: _,
     } = server.split().unwrap();
 
-    let flight = client_send.write(b"client to server".as_slice().into());
-    let flight = single(flight);
+    let mut flight = Vec::new();
+    client_send
+        .write(b"client to server".as_slice().into(), &mut flight)
+        .unwrap();
 
     // messages are not consumed until they are fully provided.
     for ll in 1..flight.len() - 1 {
@@ -131,122 +200,10 @@ fn split_incremental() {
 }
 
 #[test]
-fn split_write_tls_into() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
-
-    let SplitConnection {
-        send: mut client_send,
-        ..
-    } = client.split().unwrap();
-    let SplitConnection {
-        receive: server_recv,
-        ..
-    } = server.split().unwrap();
-
-    let mut out = [0u8; 128];
-    let written = client_send
-        .write_tls_into(b"client to server".as_slice().into(), &mut out)
-        .unwrap();
-    assert_eq!(written.plaintext_consumed, b"client to server".len());
-    assert!(written.tls_written > b"client to server".len());
-
-    check_receive_all(
-        server_recv,
-        out[..written.tls_written].to_vec(),
-        ExpectData {
-            expected: b"client to server",
-            then: ExpectReadMore,
-        },
-    );
-}
-
-#[test]
-fn split_write_tls_into_limited_space() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
-
-    let SplitConnection {
-        send: mut client_send,
-        ..
-    } = client.split().unwrap();
-    let SplitConnection {
-        receive: server_recv,
-        ..
-    } = server.split().unwrap();
-
-    let data = vec![0x42u8; 20_000];
-
-    // nothing fits in a buffer smaller than one record
-    let mut tiny = [0u8; 32];
-    let WrittenInto {
-        plaintext_consumed,
-        tls_written,
-        ..
-    } = client_send
-        .write_tls_into(data.as_slice().into(), &mut tiny)
-        .unwrap();
-    assert_eq!(plaintext_consumed, 0);
-    assert_eq!(tls_written, 0);
-
-    // one max-size record fits; the second fragment must wait
-    let mut out = vec![0u8; 16_384 + 128];
-    let first = client_send
-        .write_tls_into(data.as_slice().into(), &mut out)
-        .unwrap();
-    assert_eq!(first.plaintext_consumed, 16_384);
-
-    let server_recv = check_receive_all(
-        server_recv,
-        out[..first.tls_written].to_vec(),
-        ExpectData {
-            expected: &data[..16_384],
-            then: ExpectReadMore,
-        },
-    )
-    .unwrap();
-
-    // the remainder is consumed by a second call
-    let second = client_send
-        .write_tls_into((&data[first.plaintext_consumed..]).into(), &mut out)
-        .unwrap();
-    assert_eq!(second.plaintext_consumed, 20_000 - 16_384);
-
-    check_receive_all(
-        server_recv,
-        out[..second.tls_written].to_vec(),
-        ExpectData {
-            expected: &data[16_384..],
-            then: ExpectReadMore,
-        },
-    );
-}
-
-#[test]
 fn split_client_tickets_received() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     assert_eq!(
         client
@@ -260,7 +217,7 @@ fn split_client_tickets_received() {
 
 #[test]
 fn split_fails_during_handshake() {
-    let (client, server) = make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
+    let (client, server, _) = make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
     assert_eq!(
         client.split().err(),
         Some(Error::ApiMisuse(ApiMisuse::SplitDuringHandshake))
@@ -268,45 +225,14 @@ fn split_fails_during_handshake() {
     assert_eq!(
         server.split().err(),
         Some(Error::ApiMisuse(ApiMisuse::SplitDuringHandshake))
-    );
-}
-
-#[test]
-fn split_fails_with_pending_plaintext() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    assert_eq!(client.writer().write(b"huh").unwrap(), 3);
-    assert_eq!(server.writer().write(b"hmm").unwrap(), 3);
-
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
-
-    assert_eq!(
-        server.split().err(),
-        Some(Error::ApiMisuse(ApiMisuse::SplitWithPendingBuffers))
-    );
-    assert_eq!(
-        client.split().err(),
-        Some(Error::ApiMisuse(ApiMisuse::SplitWithPendingBuffers))
     );
 }
 
 #[test]
 fn key_update() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     let SplitConnection {
         send: mut client_send,
@@ -319,32 +245,39 @@ fn key_update() {
         ..
     } = server.split().unwrap();
 
+    let mut flight = Vec::new();
     client_send
-        .refresh_traffic_keys()
+        .refresh_traffic_keys(&mut flight)
         .unwrap();
     server_recv = check_receive_all(
         server_recv,
-        single(client_send.take_data()),
+        flight,
         ExpectFlushSender {
             then: ExpectReadMore,
         },
     )
     .unwrap();
 
-    let flight = server_send.write(b"server to client".as_slice().into());
+    let mut flight = Vec::new();
+    server_send
+        .write(b"server to client".as_slice().into(), &mut flight)
+        .unwrap();
     check_receive_all(
         client_recv,
-        flight.concat(),
+        flight,
         ExpectData {
             expected: b"server to client",
             then: ExpectReadMore,
         },
     );
 
-    let flight = client_send.write(b"client to server".as_slice().into());
+    let mut flight = Vec::new();
+    client_send
+        .write(b"client to server".as_slice().into(), &mut flight)
+        .unwrap();
     check_receive_all(
         server_recv,
-        single(flight),
+        flight,
         ExpectData {
             expected: b"client to server",
             then: ExpectReadMore,
@@ -354,15 +287,9 @@ fn key_update() {
 
 #[test]
 fn key_update_alongside_data() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     let SplitConnection {
         send: mut client_send,
@@ -375,13 +302,16 @@ fn key_update_alongside_data() {
 
     // arrange a flight that contains a key-update followed by application data.
     // both the application data and `FlushSender` should be emitted.
+    let mut flight = Vec::new();
     client_send
-        .refresh_traffic_keys()
+        .refresh_traffic_keys(&mut flight)
         .unwrap();
-    let flight = client_send.write(b"client to server".as_slice().into());
+    client_send
+        .write(b"client to server".as_slice().into(), &mut flight)
+        .unwrap();
     check_receive_all(
         server_recv,
-        flight.concat(),
+        flight,
         ExpectData {
             expected: b"client to server",
             then: ExpectFlushSender {
@@ -393,15 +323,9 @@ fn key_update_alongside_data() {
 
 #[test]
 fn close_alongside_data() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
     let SplitConnection {
         send: mut client_send,
@@ -412,9 +336,11 @@ fn close_alongside_data() {
         ..
     } = server.split().unwrap();
 
-    let mut flight = client_send.write(b"client to server".as_slice().into());
-    flight.extend(client_send.close());
-    let mut flight = flight.concat();
+    let mut flight = Vec::new();
+    client_send
+        .write(b"client to server".as_slice().into(), &mut flight)
+        .unwrap();
+    client_send.close(&mut flight).unwrap();
     flight.extend(b"rubbish");
 
     // receive of appdata does not consume subsequent data
@@ -432,37 +358,115 @@ fn close_alongside_data() {
 
 #[test]
 fn read_invalid_data_and_send_alert() {
-    let (mut client, mut server) =
-        make_pair(KeyType::EcdsaP256, &super::provider::DEFAULT_PROVIDER);
-    let (mut client_input, mut server_input) = (VecInput::default(), VecInput::default());
-    do_handshake(
-        &mut client_input,
-        &mut client,
-        &mut server_input,
-        &mut server,
-    );
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
 
-    let receive = client.split().unwrap().receive;
+    let SplitConnection { send, receive, .. } = client.split().unwrap();
 
-    let mut err = receive
+    let err = receive
         .read(&mut SliceInput::new(&mut [0u8; 5]))
         .err()
         .unwrap();
-    let data = err.take_tls_data().unwrap();
     assert_eq!(
-        err.error,
+        err,
         Error::InvalidMessage(InvalidMessage::InvalidContentType)
     );
 
-    server_input
-        .read(&mut Cursor::new(data))
+    buf.client_output.clear();
+    send.close(&mut buf.client_output)
+        .unwrap();
+
+    buf.server_input
+        .read(&mut Cursor::new(&mut buf.client_output))
         .unwrap();
     assert_eq!(
         server
-            .process_new_packets(&mut server_input)
+            .read_tls(&mut buf.server_input, &mut buf.server_output)
+            .handle_all(&mut Vec::new())
             .err(),
         Some(Error::AlertReceived(AlertDescription::DecodeError))
     );
+}
+
+#[test]
+fn kernel_conversion_fails_with_pending_send_data() {
+    // converting with a queued key-update response is refused: it would be
+    // discarded, having already consumed a send sequence number
+    let conn = split_server_with_queued_key_update();
+    assert_eq!(
+        conn.dangerous_into_kernel_connection()
+            .err(),
+        Some(ApiMisuse::KernelConnectionWithPendingSendData.into())
+    );
+
+    // flushing the send half first makes conversion possible
+    let SplitConnection {
+        send: mut server_send,
+        receive: server_recv,
+        outputs: server_outputs,
+        side_outputs,
+    } = split_server_with_queued_key_update();
+    let mut flight = Vec::new();
+    server_send
+        .write(OutboundPlain::new_empty(), &mut flight)
+        .unwrap();
+    assert!(!flight.is_empty());
+    SplitConnection {
+        send: server_send,
+        receive: server_recv,
+        outputs: server_outputs,
+        side_outputs,
+    }
+    .dangerous_into_kernel_connection()
+    .unwrap();
+}
+
+/// Handshake a pair, then deliver a `key_update` request to the server's
+/// receive half.
+///
+/// This queues an encrypted response on the server's send half, awaiting the
+/// next send-side operation.
+fn split_server_with_queued_key_update() -> SplitConnection<ServerSide> {
+    let mut server_config =
+        make_server_config(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    server_config.enable_secret_extraction = true;
+    let (mut client, mut server, mut buf) = make_pair_for_configs(
+        make_client_config(KeyType::default(), &super::provider::DEFAULT_PROVIDER),
+        server_config,
+    );
+    buf.handshake(&mut client, &mut server);
+
+    let SplitConnection {
+        send: mut client_send,
+        ..
+    } = client.split().unwrap();
+    let SplitConnection {
+        send: server_send,
+        receive: server_recv,
+        outputs: server_outputs,
+        side_outputs,
+    } = server.split().unwrap();
+
+    let mut flight = Vec::new();
+    client_send
+        .refresh_traffic_keys(&mut flight)
+        .unwrap();
+    let server_recv = check_receive_all(
+        server_recv,
+        flight,
+        ExpectFlushSender {
+            then: ExpectReadMore,
+        },
+    )
+    .unwrap();
+
+    SplitConnection {
+        send: server_send,
+        receive: server_recv,
+        outputs: server_outputs,
+        side_outputs,
+    }
 }
 
 #[track_caller]
@@ -561,10 +565,4 @@ impl ConsumeReceiveState for ExpectCloseNotify {
             other => panic!("unexpected state for ExpectCloseNotify: got {other:?}"),
         }
     }
-}
-
-#[track_caller]
-fn single(mut flight: Vec<Vec<u8>>) -> Vec<u8> {
-    assert_eq!(flight.len(), 1);
-    flight.remove(0)
 }

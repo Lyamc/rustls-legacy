@@ -19,7 +19,7 @@ use crate::sync::Arc;
 pub use crate::webpki::{verify_tls12_signature, verify_tls13_signature};
 #[cfg(doc)]
 use crate::{ClientConfig, ConfigBuilder, ServerConfig, client, crypto, server};
-use crate::{SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite};
+use crate::{SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, quic};
 
 /// TLS message encryption/decryption interfaces.
 pub mod cipher;
@@ -52,49 +52,21 @@ pub use legacy_rsa::{RsaPremasterDecrypt, RsaPremasterDecryptor};
 /// Hybrid public key encryption (RFC 9180).
 pub mod hpke;
 
-#[cfg(any(doc, test))]
+#[cfg(test)]
 pub(crate) mod test_provider;
 #[cfg(test)]
-pub(crate) use test_provider::TEST_PROVIDER;
-#[cfg(doc)]
-#[doc(hidden)]
-pub use test_provider::TEST_PROVIDER;
-#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
-pub(crate) use test_provider::TLS13_TEST_SUITE;
+pub(crate) use test_provider::{TEST_PROVIDER, TLS13_TEST_SUITE};
 
 // Message signing interfaces.
 mod signer;
 pub use signer::{
     CertificateIdentity, Credentials, Identity, InconsistentKeys, SelectedCredential, Signer,
-    SigningKey, SingleCredential, public_key_to_spki,
+    SigningKey, SingleCredential, VerifiedIdentity, public_key_to_spki,
 };
 
 pub use crate::suites::CipherSuiteCommon;
 
 /// Controls core cryptography used by rustls.
-///
-/// This structure provides defaults. Everything in it can be overridden at
-/// runtime by replacing field values as needed.
-///
-/// # Using the per-process default `CryptoProvider`
-///
-/// If it is hard to pass a specific `CryptoProvider` to all callers that need to establish
-/// TLS connections, you can store a per-process `CryptoProvider` default via
-/// [`CryptoProvider::install_default()`]. When initializing a `ClientConfig` or `ServerConfig` via
-/// [`ClientConfig::builder()`] or [`ServerConfig::builder()`], you can obtain the installed
-/// provider via [`CryptoProvider::get_default()`].
-///
-/// The intention is that an application can specify the [`CryptoProvider`] they wish to use
-/// once, and have that apply to the variety of places where their application does TLS
-/// (which may be wrapped inside other libraries).
-/// They should do this by calling [`CryptoProvider::install_default()`] early on.
-///
-/// To achieve this goal:
-///
-/// - _libraries_ should use [`ClientConfig::builder()`]/[`ServerConfig::builder()`]
-///   or otherwise rely on the [`CryptoProvider::get_default()`] provider.
-/// - _applications_ should call [`CryptoProvider::install_default()`] early
-///   in their `fn main()`.
 ///
 /// # Using a specific `CryptoProvider`
 ///
@@ -164,7 +136,7 @@ pub use crate::suites::CipherSuiteCommon;
 /// Call [`CryptoProvider::fips()`] to determine the FIPS status of a given provider.
 ///
 /// You can verify the configuration at runtime by checking
-/// [`ServerConfig::fips()`]/[`ClientConfig::fips()`] return `true`.
+/// [`ServerConfig::fips()`]/[`ClientConfig::fips()`].
 #[expect(clippy::exhaustive_structs)]
 #[derive(Debug, Clone)]
 pub struct CryptoProvider {
@@ -216,25 +188,6 @@ pub struct CryptoProvider {
 }
 
 impl CryptoProvider {
-    /// Sets this `CryptoProvider` as the default for this process.
-    ///
-    /// This can be called successfully at most once in any process execution.
-    ///
-    /// After calling this, other callers can obtain a reference to the installed
-    /// default via [`CryptoProvider::get_default()`].
-    pub fn install_default(self) -> Result<(), Arc<Self>> {
-        static_default::install_default(self)
-    }
-}
-
-impl CryptoProvider {
-    /// Returns the default `CryptoProvider` for this process.
-    ///
-    /// This will be `None` if no default has been set yet.
-    pub fn get_default() -> Option<&'static Arc<Self>> {
-        static_default::get_default()
-    }
-
     /// Return the FIPS validation status for this `CryptoProvider`.
     ///
     /// This covers only the cryptographic parts of FIPS approval.  There are
@@ -338,6 +291,29 @@ impl CryptoProvider {
             )
     }
 
+    /// Check that this configuration can be used for QUIC connections.
+    ///
+    /// QUIC requires TLS 1.3 with a QUIC-compatible `TLS13_AES_128_GCM_SHA256` cipher suite to
+    /// protect initial packets (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
+    /// [`ServerConfig::max_early_data_size`] must be either 0 or 2^32-1.
+    ///
+    /// These are the same checks made when creating a QUIC server connection.
+    pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
+        let suites = &self.tls13_cipher_suites;
+        if suites.is_empty() {
+            return Err(ApiMisuse::QuicRequiresTls13Support.into());
+        }
+
+        suites
+            .iter()
+            .find_map(|&scs| match scs.common.suite {
+                CipherSuite::TLS13_AES_128_GCM_SHA256 => Some(quic::Suite::try_from(scs)),
+                _ => None,
+            })
+            .transpose()?
+            .ok_or_else(|| ApiMisuse::NoQuicInitialCipherSuite.into())
+    }
+
     /// We support a given TLS version if at least one ciphersuite for the version
     /// is available.
     pub(crate) fn supports_version(&self, v: ProtocolVersion) -> bool {
@@ -397,7 +373,7 @@ pub struct WebPkiSupportedAlgorithms {
     /// - The list of verification algorithms for each mapping must be non-empty.
     ///
     /// This is one (`SignatureScheme`) to many ([`SignatureVerificationAlgorithm`]) because
-    /// (depending on the protocol version) there is not necessary a 1-to-1 mapping.
+    /// (depending on the protocol version) there is not necessarily a 1-to-1 mapping.
     ///
     /// For TLS1.2, all `SignatureVerificationAlgorithm`s are tried in sequence.
     ///
@@ -414,8 +390,7 @@ pub struct WebPkiSupportedAlgorithms {
 impl WebPkiSupportedAlgorithms {
     /// Creating a `WebPkiSupportedAlgorithms` and checking its consistency.
     ///
-    /// This is intended to only be called in const context, so the panics are
-    /// compile-time.
+    /// This is intended to only be called in const context.
     pub const fn new(
         all: &'static [&'static dyn SignatureVerificationAlgorithm],
         mapping: &'static [(
@@ -434,7 +409,6 @@ impl WebPkiSupportedAlgorithms {
             if s.mapping[i].1.is_empty() {
                 return Err(ApiMisuse::NoSignatureVerificationAlgorithms);
             }
-            assert!(!s.mapping[i].1.is_empty());
             i += 1;
         }
 
@@ -622,20 +596,21 @@ pub trait TicketerFactory: Debug + Send + Sync {
 
 /// A trait for the ability to encrypt and decrypt tickets.
 pub trait TicketProducer: Debug + Send + Sync {
-    /// Encrypt and authenticate `plain`, returning the resulting
-    /// ticket.  Return None if `plain` cannot be encrypted for
-    /// some reason: an empty ticket will be sent and the connection
-    /// will continue.
+    /// Encrypt and authenticate `plain`, returning the resulting ticket.
+    ///
+    /// Return None if `plain` cannot be encrypted for some reason: an empty
+    /// ticket (in TLS1.2), or no ticket (in TLS1.3), will be sent and the
+    /// connection will continue.
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>>;
 
-    /// Decrypt `cipher`, validating its authenticity protection
-    /// and recovering the plaintext.  `cipher` is fully attacker
-    /// controlled, so this decryption must be side-channel free,
-    /// panic-proof, and otherwise bullet-proof.  If the decryption
-    /// fails, return None.
+    /// Decrypt `cipher`, validating its authenticity protection and recovering the plaintext.
+    ///
+    /// `cipher` is fully attacker controlled, so this decryption must be side-channel free,
+    /// panic free, and otherwise bullet-proof.  If the decryption fails, return None.
     fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>>;
 
     /// Returns the lifetime of tickets produced now.
+    ///
     /// The lifetime is provided as a hint to clients that the
     /// ticket will not be useful after the given time.
     ///
@@ -644,26 +619,10 @@ pub trait TicketProducer: Debug + Send + Sync {
     ///
     /// The objective is to limit damage to forward secrecy caused
     /// by tickets, not just limiting their lifetime.
+    ///
+    /// TLS 1.3 requires lifetimes to not exceed seven days.  Longer
+    /// lifetimes are clamped to that value.
     fn lifetime(&self) -> Duration;
-}
-
-mod static_default {
-    use std::sync::OnceLock;
-
-    use super::CryptoProvider;
-    use crate::sync::Arc;
-
-    pub(crate) fn install_default(
-        default_provider: CryptoProvider,
-    ) -> Result<(), Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER.set(Arc::new(default_provider))
-    }
-
-    pub(crate) fn get_default() -> Option<&'static Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER.get()
-    }
-
-    static PROCESS_DEFAULT_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 }
 
 #[cfg(test)]
@@ -707,5 +666,66 @@ pub(crate) fn tls12_only(provider: CryptoProvider) -> CryptoProvider {
     CryptoProvider {
         tls13_cipher_suites: Cow::default(),
         ..provider
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec};
+
+    use super::*;
+
+    #[test]
+    fn webpkisupportedalgorithms_construction() {
+        assert_eq!(
+            WebPkiSupportedAlgorithms::new(&[], &[]).err(),
+            Some(ApiMisuse::NoSignatureVerificationAlgorithms)
+        );
+        assert_eq!(
+            WebPkiSupportedAlgorithms::new(
+                &[&DummySigVer],
+                &[(SignatureScheme::ECDSA_NISTP256_SHA256, &[])]
+            )
+            .err(),
+            Some(ApiMisuse::NoSignatureVerificationAlgorithms)
+        );
+
+        let v = WebPkiSupportedAlgorithms::new(
+            &[&DummySigVer],
+            &[(SignatureScheme::ECDSA_NISTP256_SHA256, &[&DummySigVer])],
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{v:?}"),
+            "WebPkiSupportedAlgorithms { all: [ .. ], mapping: [ECDSA_NISTP256_SHA256] }"
+        );
+        assert_eq!(
+            v.supported_schemes(),
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        );
+        assert_eq!(v.mapping().len(), 1);
+    }
+
+    #[derive(Debug)]
+    struct DummySigVer;
+
+    impl SignatureVerificationAlgorithm for DummySigVer {
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn verify_signature(
+            &self,
+            _public_key: &[u8],
+            _message: &[u8],
+            _signature: &[u8],
+        ) -> Result<(), pki_types::InvalidSignature> {
+            todo!()
+        }
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn public_key_alg_id(&self) -> pki_types::AlgorithmIdentifier {
+            todo!()
+        }
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn signature_alg_id(&self) -> pki_types::AlgorithmIdentifier {
+            todo!()
+        }
     }
 }

@@ -1,67 +1,66 @@
 use alloc::boxed::Box;
 use alloc::string::ToString;
+use alloc::vec::Vec;
 use core::{array, fmt};
 
 use pki_types::FipsStatus;
 use zeroize::Zeroize;
 
+use crate::crypto::tls13::{HkdfExpander, HkdfLabel, OutputLengthError};
 use crate::enums::{ContentType, ProtocolVersion};
 use crate::error::{ApiMisuse, Error};
 use crate::msgs::{put_u16, put_u64};
 use crate::suites::ConnectionTrafficSecrets;
 
 mod messages;
-pub(crate) use messages::encode_record_header;
 pub use messages::{
-    EncodedMessage, EncryptBuffer, InboundOpaque, MessageError, OutboundPlain, Payload,
+    EncodableVersion, InboundOpaque, OutboundPlain, Payload, Record, RecordError,
+    encode_record_header,
 };
-
-mod record_layer;
-pub(crate) use record_layer::{Decrypted, DecryptionState, EncryptionState, PreEncryptAction};
 
 #[cfg(feature = "legacy-tls12")]
 mod legacy_cbc;
 #[cfg(feature = "legacy-tls12")]
 pub use legacy_cbc::{
-    AesCbcHmac, Tls12CbcMacAlgorithm, AES_128_CBC_SHA, AES_128_CBC_SHA256, AES_256_CBC_SHA,
-    AES_256_CBC_SHA256,
+    AES_128_CBC_SHA, AES_128_CBC_SHA256, AES_256_CBC_SHA, AES_256_CBC_SHA256, AesCbcHmac,
+    Tls12CbcMacAlgorithm,
 };
 
-/// Factory trait for building `MessageEncrypter` and `MessageDecrypter` for a TLS1.3 cipher suite.
+/// Factory trait for building [`RecordEncrypter`] and [`RecordDecrypter`] for a TLS1.3 cipher suite.
 pub trait Tls13AeadAlgorithm: Send + Sync {
-    /// Build a `MessageEncrypter` for the given key/iv.
-    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter>;
+    /// Build a [`RecordEncrypter`] for the given key/iv.
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter>;
 
-    /// Build a `MessageDecrypter` for the given key/iv.
-    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter>;
+    /// Build a [`RecordDecrypter`] for the given key/iv.
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter>;
 
-    /// The length of key in bytes required by `encrypter()` and `decrypter()`.
+    /// The length of key in bytes required by [`Self::encrypter()`] and [`Self::decrypter()`].
     fn key_len(&self) -> usize;
 
-    /// The length of IV in bytes required by `encrypter()` and `decrypter()`.
+    /// The length of IV in bytes required by [`Self::encrypter()`] and [`Self::decrypter()`].
     fn iv_len(&self) -> usize {
         NONCE_LEN
     }
 
-    /// Convert the key material from `key`/`iv`, into a `ConnectionTrafficSecrets` item.
+    /// Convert the key material from `key`/`iv`, into a [`ConnectionTrafficSecrets`] item.
     ///
     /// May return [`UnsupportedOperationError`] if the AEAD algorithm is not a supported
-    /// variant of `ConnectionTrafficSecrets`.
+    /// variant of [`ConnectionTrafficSecrets`].
     fn extract_keys(
         &self,
         key: AeadKey,
         iv: Iv,
     ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError>;
 
-    /// Return `true` if this is backed by a FIPS-approved implementation.
+    /// Return the FIPS validation status of this implementation.
     fn fips(&self) -> FipsStatus {
         FipsStatus::Unvalidated
     }
 }
 
-/// Factory trait for building `MessageEncrypter` and `MessageDecrypter` for a TLS1.2 cipher suite.
+/// Factory trait for building [`RecordEncrypter`] and [`RecordDecrypter`] for a TLS1.2 cipher suite.
 pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
-    /// Build a `MessageEncrypter` for the given key/iv and extra key block (which can be used for
+    /// Build a `RecordEncrypter` for the given key/iv and extra key block (which can be used for
     /// improving explicit nonce size security, if needed).
     ///
     /// The length of `key` is set by [`KeyBlockShape::enc_key_len`].
@@ -69,14 +68,14 @@ pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
     /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`].
     ///
     /// The length of `extra` is set by [`KeyBlockShape::explicit_nonce_len`].
-    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn MessageEncrypter>;
+    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn RecordEncrypter>;
 
-    /// Build a `MessageDecrypter` for the given key/iv.
+    /// Build a `RecordDecrypter` for the given key/iv.
     ///
     /// The length of `key` is set by [`KeyBlockShape::enc_key_len`].
     ///
     /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`].
-    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter>;
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter>;
 
     /// Return a `KeyBlockShape` that defines how large the `key_block` is and how it
     /// is split up prior to calling `encrypter()`, `decrypter()` and/or `extract_keys()`.
@@ -88,7 +87,7 @@ pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
     ///
     /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`].
     ///
-    /// The length of `extra` is set by [`KeyBlockShape::explicit_nonce_len`].
+    /// The length of `explicit` is set by [`KeyBlockShape::explicit_nonce_len`].
     ///
     /// May return [`UnsupportedOperationError`] if the AEAD algorithm is not a supported
     /// variant of `ConnectionTrafficSecrets`.
@@ -139,19 +138,19 @@ pub struct KeyBlockShape {
 
     /// How long keys are.
     ///
-    /// `enc_key_length` terminology is from the standard ([RFC5246 A.6]).
+    /// `enc_key_length` terminology is from the standard ([RFC 5246 A.6]).
     ///
-    /// [RFC5246 A.6]: <https://www.rfc-editor.org/rfc/rfc5246#appendix-A.6>
+    /// [RFC 5246 A.6]: <https://www.rfc-editor.org/info/rfc5246#appendix-A.6>
     pub enc_key_len: usize,
 
     /// How long the fixed part of the 'IV' is.
     ///
-    /// `fixed_iv_length` terminology is from the standard ([RFC5246 A.6]).
+    /// `fixed_iv_length` terminology is from the standard ([RFC 5246 A.6]).
     ///
     /// This isn't usually an IV, but we continue the
     /// terminology misuse to match the standard.
     ///
-    /// [RFC5246 A.6]: <https://www.rfc-editor.org/rfc/rfc5246#appendix-A.6>
+    /// [RFC 5246 A.6]: <https://www.rfc-editor.org/info/rfc5246#appendix-A.6>
     pub fixed_iv_len: usize,
 
     /// This is a non-standard extension which extends the
@@ -161,41 +160,40 @@ pub struct KeyBlockShape {
     pub explicit_nonce_len: usize,
 }
 
-/// Objects with this trait can decrypt TLS messages.
-pub trait MessageDecrypter: Send + Sync {
-    /// Decrypt the given TLS message `msg`, using the sequence number
+/// Objects with this trait can decrypt TLS records.
+pub trait RecordDecrypter: Send + Sync {
+    /// Decrypt the given TLS record, using the sequence number
     /// `seq` which can be used to derive a unique [`Nonce`].
     fn decrypt<'a>(
         &mut self,
-        msg: EncodedMessage<InboundOpaque<'a>>,
+        record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error>;
+    ) -> Result<Record<&'a [u8]>, Error>;
 }
 
-/// Objects with this trait can encrypt TLS messages.
-pub trait MessageEncrypter: Send + Sync {
-    /// Encrypt the given TLS message `msg` into `out`, using the sequence number
-    /// `seq` which can be used to derive a unique [`Nonce`].
+/// Objects with this trait can encrypt TLS records.
+pub trait RecordEncrypter: Send + Sync {
+    /// Encrypt the given TLS record, appending it to `out`.
     ///
-    /// The encrypted payload including all framing the ciphersuite requires, such
-    /// as any explicit nonce, padding and/or authentication tag, is written to the
-    /// front of `out`. `out` must be at least [`Self::encrypted_payload_len()`] bytes
-    /// long. See [`EncryptBuffer`] for a convenient wrapper.
+    /// `seq` is the sequence number of this record, which can be used to derive a unique [`Nonce`].
     ///
-    /// The returned message describes the resulting record: its payload borrows the
-    /// written prefix of `out`, and its `typ` and `version` are what the record
-    /// header should carry on the wire. Encoding the record header is the caller's
-    /// responsibility and implementations of the `MessageEncrypter` trait must not
-    /// write it to `out` themselves.
-    fn encrypt<'a>(
+    /// A full wire-format TLS record, including all framing the ciphersuite requires,
+    /// such as any explicit nonce, padding and/or authentication tag, must be appended to `out`.
+    /// Any existing data on the front of `out` must be left alone.
+    fn encrypt(
         &mut self,
-        msg: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error>;
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error>;
 
-    /// Return the length of the ciphertext that results from encrypting plaintext of
-    /// length `payload_len`
+    /// Return the length of the ciphertext that results from encrypting plaintext of length `payload_len`.
+    ///
+    /// For a zero `payload_len` this should return the _minimum_ overhead for any
+    /// payload.  Then, to fragment a long payload into chunks of length `F`,
+    /// Rustls will first set `A := encrypted_payload_len(0)` and then supply the
+    /// payload to [`Self::encrypt()`] in chunks of length `F - A`.  Each `encrypt()`
+    /// is then free to pad or otherwise transform the length at its option.
     fn encrypted_payload_len(&self, payload_len: usize) -> usize;
 }
 
@@ -248,7 +246,7 @@ impl AsRef<[u8]> for Iv {
     }
 }
 
-/// A nonce.  This is unique for all messages on a connection.
+/// A nonce.  This is unique for all records on a connection.
 pub struct Nonce {
     buf: [u8; Iv::MAX_LEN],
     len: usize,
@@ -302,7 +300,7 @@ impl Nonce {
     /// Returns an error if the nonce length is not `N`.
     ///
     /// For standard nonces, use `nonce.to_array::<NONCE_LEN>()?` or just `nonce.to_array()?`
-    /// which defaults to `NONCE_LEN`.
+    /// which defaults to [`NONCE_LEN`].
     pub fn to_array<const N: usize>(&self) -> Result<[u8; N], Error> {
         if self.len != N {
             return Err(ApiMisuse::NonceArraySizeMismatch {
@@ -340,13 +338,15 @@ pub const NONCE_LEN: usize = 12;
 
 /// Returns a TLS1.3 `additional_data` encoding.
 ///
-/// See RFC8446 s5.2 for the `additional_data` definition.
+/// For decryption, the parameters should be those that were received on the wire.
+/// For encryption, the parameters should be those that will be put on the wire.
+///
+/// See RFC 9846 s5.2 for the `additional_data` definition.
 #[inline]
-pub fn make_tls13_aad(payload_len: usize) -> [u8; 5] {
-    let version = ProtocolVersion::TLSv1_2.to_array();
+pub fn make_tls13_aad(typ: ContentType, version: ProtocolVersion, payload_len: usize) -> [u8; 5] {
+    let version = version.to_array();
     [
-        ContentType::ApplicationData.into(),
-        // Note: this is `legacy_record_version`, i.e. TLS1.2 even for TLS1.3.
+        typ.into(),
         version[0],
         version[1],
         (payload_len >> 8) as u8,
@@ -356,7 +356,7 @@ pub fn make_tls13_aad(payload_len: usize) -> [u8; 5] {
 
 /// Returns a TLS1.2 `additional_data` encoding.
 ///
-/// See RFC5246 s6.2.3.3 for the `additional_data` definition.
+/// See RFC 5246 s6.2.3.3 for the `additional_data` definition.
 #[inline]
 pub fn make_tls12_aad(
     seq: u64,
@@ -391,12 +391,20 @@ impl AeadKey {
         key
     }
 
-    pub(crate) fn with_length(self, len: usize) -> Self {
-        assert!(len <= self.used);
-        Self {
-            buf: self.buf,
+    /// Builds a key of `len` bytes by letting `fill` write directly into it.
+    pub(crate) fn expand(
+        expander: &dyn HkdfExpander,
+        label: &HkdfLabel<'_>,
+        len: usize,
+    ) -> Result<Self, OutputLengthError> {
+        debug_assert!(len <= Self::MAX_LEN);
+        let mut key = Self {
+            buf: [0u8; Self::MAX_LEN],
             used: len,
-        }
+        };
+
+        expander.expand_slice(&label.info(), &mut key.buf[..len])?;
+        Ok(key)
     }
 
     /// Largest possible AEAD key in the ciphersuites we support.
@@ -406,7 +414,7 @@ impl AeadKey {
 impl Drop for AeadKey {
     #[inline(never)]
     fn drop(&mut self) {
-        self.buf.zeroize();
+        self.buf[..self.used].zeroize();
     }
 }
 
@@ -439,18 +447,22 @@ pub(crate) struct FakeAead;
 
 #[cfg(test)]
 impl Tls12AeadAlgorithm for FakeAead {
-    fn encrypter(&self, _: AeadKey, _: &[u8], _: &[u8]) -> Box<dyn MessageEncrypter> {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn encrypter(&self, _: AeadKey, _: &[u8], _: &[u8]) -> Box<dyn RecordEncrypter> {
         todo!()
     }
 
-    fn decrypter(&self, _: AeadKey, _: &[u8]) -> Box<dyn MessageDecrypter> {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn decrypter(&self, _: AeadKey, _: &[u8]) -> Box<dyn RecordDecrypter> {
         todo!()
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn key_block_shape(&self) -> KeyBlockShape {
         todo!()
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn extract_keys(
         &self,
         _: AeadKey,

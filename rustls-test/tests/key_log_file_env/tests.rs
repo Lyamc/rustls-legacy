@@ -6,7 +6,7 @@
 //!
 //! See https://github.com/rust-lang/rust/issues/90308; despite not being marked
 //! `unsafe`, `env::var::set_var` is an unsafe function. These tests are separated
-//! from the rest of the tests so that their use of `set_ver` is less likely to
+//! from the rest of the tests so that their use of `set_var` is less likely to
 //! affect them; as of the time these tests were moved to this file, Cargo will
 //! compile each test suite file to a separate executable, so these will be run
 //! in a completely separate process. This way, executing every test through
@@ -24,45 +24,34 @@
 #![allow(clippy::duplicate_mod)]
 
 use std::env;
-use std::io::Write;
 use std::sync::Arc;
 
-use rustls::{Connection, VecInput};
-use rustls_test::{
-    KeyType, do_handshake, make_client_config, make_pair_for_arc_configs, make_server_config,
-    transfer,
-};
+use rustls_test::{MultiTest, make_pair_for_arc_configs, transfer};
 use rustls_util::KeyLogFile;
 
-use super::{ALL_VERSIONS, provider, serialized};
+use super::{provider, serialized};
 
 #[test]
 fn exercise_key_log_file_for_client() {
     serialized(|| {
-        let provider = provider::DEFAULT_PROVIDER;
-        let server_config = Arc::new(make_server_config(KeyType::Rsa2048, &provider));
         unsafe { env::set_var("SSLKEYLOGFILE", "./sslkeylogfile.txt") };
 
-        for version_provider in ALL_VERSIONS {
-            let mut client_config = make_client_config(KeyType::Rsa2048, &version_provider);
+        for (client_config, server_config, _) in MultiTest::new(provider::DEFAULT_PROVIDER) {
+            let mut client_config = Arc::unwrap_or_clone(client_config);
             client_config.key_log = Arc::new(KeyLogFile::new());
+            let client_config = Arc::new(client_config);
 
-            let (mut client, mut server) =
-                make_pair_for_arc_configs(&Arc::new(client_config), &server_config);
-            let mut client_input = VecInput::default();
-            let mut server_input = VecInput::default();
+            let (mut client, mut server, mut buf) =
+                make_pair_for_arc_configs(&client_config, &server_config);
 
-            assert_eq!(5, client.writer().write(b"hello").unwrap());
-
-            do_handshake(
-                &mut client_input,
-                &mut client,
-                &mut server_input,
-                &mut server,
-            );
-            transfer(&mut client, &mut server_input);
+            buf.handshake(&mut client, &mut server);
+            client
+                .write(b"hello".into(), &mut buf.client_output)
+                .unwrap();
+            transfer(&mut buf.client_output, &mut buf.server_input);
             server
-                .process_new_packets(&mut server_input)
+                .read_tls(&mut buf.server_input, &mut buf.server_output)
+                .handle_all(&mut Vec::new())
                 .unwrap();
         }
     })
@@ -71,31 +60,24 @@ fn exercise_key_log_file_for_client() {
 #[test]
 fn exercise_key_log_file_for_server() {
     serialized(|| {
-        let mut server_config = make_server_config(KeyType::Rsa2048, &provider::DEFAULT_PROVIDER);
-
         unsafe { env::set_var("SSLKEYLOGFILE", "./sslkeylogfile.txt") };
-        server_config.key_log = Arc::new(KeyLogFile::new());
 
-        let server_config = Arc::new(server_config);
+        for (client_config, server_config, _) in MultiTest::new(provider::DEFAULT_PROVIDER) {
+            let mut server_config = Arc::unwrap_or_clone(server_config);
+            server_config.key_log = Arc::new(KeyLogFile::new());
+            let server_config = Arc::new(server_config);
 
-        for version_provider in ALL_VERSIONS {
-            let client_config = make_client_config(KeyType::Rsa2048, &version_provider);
-            let (mut client, mut server) =
-                make_pair_for_arc_configs(&Arc::new(client_config), &server_config);
-            let mut client_input = VecInput::default();
-            let mut server_input = VecInput::default();
+            let (mut client, mut server, mut buf) =
+                make_pair_for_arc_configs(&client_config, &server_config);
 
-            assert_eq!(5, client.writer().write(b"hello").unwrap());
-
-            do_handshake(
-                &mut client_input,
-                &mut client,
-                &mut server_input,
-                &mut server,
-            );
-            transfer(&mut client, &mut server_input);
+            buf.handshake(&mut client, &mut server);
+            client
+                .write(b"hello".into(), &mut buf.client_output)
+                .unwrap();
+            transfer(&mut buf.client_output, &mut buf.server_input);
             server
-                .process_new_packets(&mut server_input)
+                .read_tls(&mut buf.server_input, &mut buf.server_output)
+                .handle_all(&mut Vec::new())
                 .unwrap();
         }
     })

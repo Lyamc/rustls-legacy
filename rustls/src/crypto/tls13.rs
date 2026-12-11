@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 use super::hmac;
 use super::kx::ActiveKeyExchange;
 use crate::enums::ProtocolVersion;
-use crate::error::Error;
+use crate::error::{ApiMisuse, Error};
 
 /// Implementation of `HkdfExpander` via `hmac::Key`.
 pub struct HkdfExpanderUsingHmac(Box<dyn hmac::Key>);
@@ -127,9 +127,82 @@ pub trait HkdfExpander: Send + Sync {
     fn hash_len(&self) -> usize;
 }
 
+/// The `HkdfLabel` structure used as the `info` input to [HKDF-Expand-Label].
+///
+/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/info/rfc9846#section-7.1>
+pub(crate) struct HkdfLabel<'a> {
+    output_len: [u8; 2],
+    label_len: [u8; 1],
+    label: Label<'a>,
+    context_len: [u8; 1],
+    context: &'a [u8],
+}
+
+impl<'a> HkdfLabel<'a> {
+    pub(crate) fn new(label: Label<'a>, context: &'a [u8], n: usize) -> Self {
+        Self {
+            output_len: u16::to_be_bytes(n as u16),
+            // `Label` guarantees this fits in one byte.
+            label_len: u8::to_be_bytes((Label::PREFIX.len() + label.0.len()) as u8),
+            label,
+            context_len: u8::to_be_bytes(context.len() as u8),
+            context,
+        }
+    }
+
+    pub(crate) fn info(&self) -> [&[u8]; 6] {
+        let Self {
+            output_len,
+            label_len,
+            label,
+            context_len,
+            context,
+        } = self;
+
+        [
+            output_len,
+            label_len,
+            Label::PREFIX,
+            label.0,
+            context_len,
+            context,
+        ]
+    }
+}
+
+/// The label of a [HKDF-Expand-Label] derivation.
+///
+/// [`HkdfLabel`] holds the label after a fixed prefix, with a one byte
+/// length, so a label is at most 249 bytes. `Label::fixed()` checks that
+/// at compile time and `Label::tls13()` at run time.
+///
+/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc9846#section-7.1>
+#[derive(Clone, Copy)]
+pub(crate) struct Label<'a>(&'a [u8]);
+
+impl Label<'static> {
+    /// A label known at compile time.
+    pub(crate) const fn fixed<const N: usize>(label: &'static [u8; N]) -> Self {
+        const { assert!(Self::PREFIX.len() + N <= u8::MAX as usize) };
+        Self(label)
+    }
+}
+
+impl<'a> Label<'a> {
+    /// A label supplied at run time, which fails if it is too long to encode.
+    pub(crate) fn tls13(label: &'a [u8]) -> Result<Self, Error> {
+        match u8::try_from(Self::PREFIX.len() + label.len()) {
+            Ok(_) => Ok(Self(label)),
+            Err(_) => Err(ApiMisuse::ExporterLabelTooLong.into()),
+        }
+    }
+
+    const PREFIX: &'static [u8] = b"tls13 ";
+}
+
 /// A HKDF implementation oriented to the needs of TLS1.3.
 ///
-/// See [RFC5869](https://datatracker.ietf.org/doc/html/rfc5869) for the terminology
+/// See [RFC 5869](https://www.rfc-editor.org/info/rfc5869) for the terminology
 /// used in this definition.
 ///
 /// You can use [`HkdfUsingHmac`] which implements this trait on top of an implementation
@@ -175,7 +248,7 @@ pub trait Hkdf: Send + Sync {
     /// This should use the same hash function as the HKDF functions in this
     /// trait.
     ///
-    /// See [RFC2104](https://datatracker.ietf.org/doc/html/rfc2104) for the
+    /// See [RFC 2104](https://www.rfc-editor.org/info/rfc2104) for the
     /// definition of HMAC.
     fn hmac_sign(&self, key: &OkmBlock, message: &[u8]) -> hmac::Tag;
 
@@ -238,9 +311,10 @@ impl OkmBlock {
     pub fn new(bytes: &[u8]) -> Self {
         let mut tag = Self {
             buf: [0u8; Self::MAX_LEN],
-            used: bytes.len(),
+            used: 0,
         };
         tag.buf[..bytes.len()].copy_from_slice(bytes);
+        tag.used = bytes.len();
         tag
     }
 
@@ -251,7 +325,7 @@ impl OkmBlock {
 impl Drop for OkmBlock {
     #[inline(never)]
     fn drop(&mut self) {
-        self.buf.zeroize();
+        self.buf[..self.used].zeroize();
     }
 }
 

@@ -16,10 +16,9 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use super::{
-    EncodedMessage, EncryptBuffer, InboundOpaque, KeyBlockShape, MessageDecrypter,
-    MessageEncrypter, OutboundPlain,
+    InboundOpaque, KeyBlockShape, OutboundPlain, Record, RecordDecrypter, RecordEncrypter,
+    encode_record_header, make_tls12_aad,
 };
-use crate::enums::{ContentType, ProtocolVersion};
 use crate::error::Error;
 use crate::msgs::MAX_FRAGMENT_LEN;
 
@@ -28,13 +27,13 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
-/// Factory for TLS 1.2 CBC+HMAC `MessageEncrypter` / `MessageDecrypter`.
+/// Factory for TLS 1.2 CBC+HMAC `RecordEncrypter` / `RecordDecrypter`.
 ///
 /// Key material layout follows RFC 5246 A.6:
 /// `client_write_MAC | server_write_MAC | client_write_key | server_write_key |
 ///  client_IV | server_IV`.
 pub trait Tls12CbcMacAlgorithm: Send + Sync + 'static {
-    /// Build a message encrypter from the write-side MAC key, encryption key, and fixed IV.
+    /// Build a record encrypter from the write-side MAC key, encryption key, and fixed IV.
     ///
     /// For TLS 1.2 CBC, the fixed IV from the key block is unused for the per-record
     /// explicit IV (TLS 1.1+); a fresh random IV is generated each record.
@@ -43,15 +42,15 @@ pub trait Tls12CbcMacAlgorithm: Send + Sync + 'static {
         mac_key: &[u8],
         enc_key: &[u8],
         fixed_iv: &[u8],
-    ) -> Result<Box<dyn MessageEncrypter>, Error>;
+    ) -> Result<Box<dyn RecordEncrypter>, Error>;
 
-    /// Build a message decrypter from the read-side MAC key, encryption key, and fixed IV.
+    /// Build a record decrypter from the read-side MAC key, encryption key, and fixed IV.
     fn decrypter(
         &self,
         mac_key: &[u8],
         enc_key: &[u8],
         fixed_iv: &[u8],
-    ) -> Result<Box<dyn MessageDecrypter>, Error>;
+    ) -> Result<Box<dyn RecordDecrypter>, Error>;
 
     /// Key-block partition for this suite (must set non-zero [`KeyBlockShape::mac_key_len`]).
     fn key_block_shape(&self) -> KeyBlockShape;
@@ -137,16 +136,14 @@ impl AesCbcHmac {
     fn compute_mac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
         match self.mac {
             MacKind::Sha1 => {
-                let mut m = Hmac::<Sha1>::new_from_slice(key).map_err(|_| Error::General(
-                    "invalid HMAC-SHA1 key".into(),
-                ))?;
+                let mut m = Hmac::<Sha1>::new_from_slice(key)
+                    .map_err(|_| Error::General("invalid HMAC-SHA1 key".into()))?;
                 m.update(data);
                 Ok(m.finalize().into_bytes().to_vec())
             }
             MacKind::Sha256 => {
-                let mut m = Hmac::<Sha256>::new_from_slice(key).map_err(|_| Error::General(
-                    "invalid HMAC-SHA256 key".into(),
-                ))?;
+                let mut m = Hmac::<Sha256>::new_from_slice(key)
+                    .map_err(|_| Error::General("invalid HMAC-SHA256 key".into()))?;
                 m.update(data);
                 Ok(m.finalize().into_bytes().to_vec())
             }
@@ -193,7 +190,7 @@ impl Tls12CbcMacAlgorithm for AesCbcHmac {
         mac_key: &[u8],
         enc_key: &[u8],
         _fixed_iv: &[u8],
-    ) -> Result<Box<dyn MessageEncrypter>, Error> {
+    ) -> Result<Box<dyn RecordEncrypter>, Error> {
         if mac_key.len() != self.mac_len() || enc_key.len() != self.enc_key_len() {
             return Err(Error::General("CBC key lengths mismatch".into()));
         }
@@ -209,7 +206,7 @@ impl Tls12CbcMacAlgorithm for AesCbcHmac {
         mac_key: &[u8],
         enc_key: &[u8],
         _fixed_iv: &[u8],
-    ) -> Result<Box<dyn MessageDecrypter>, Error> {
+    ) -> Result<Box<dyn RecordDecrypter>, Error> {
         if mac_key.len() != self.mac_len() || enc_key.len() != self.enc_key_len() {
             return Err(Error::General("CBC key lengths mismatch".into()));
         }
@@ -256,19 +253,6 @@ impl Drop for CbcMacDecrypter {
     }
 }
 
-fn mac_header(seq: u64, typ: ContentType, version: ProtocolVersion, content_len: usize) -> [u8; 13] {
-    let mut h = [0u8; 13];
-    h[0..8].copy_from_slice(&seq.to_be_bytes());
-    h[8] = typ.into();
-    let [vh, vl] = version.to_array();
-    h[9] = vh;
-    h[10] = vl;
-    let [lh, ll] = (content_len as u16).to_be_bytes();
-    h[11] = lh;
-    h[12] = ll;
-    h
-}
-
 fn pkcs7_pad(data: &mut Vec<u8>, block_len: usize) {
     let pad = block_len - (data.len() % block_len);
     let b = (pad - 1) as u8;
@@ -295,22 +279,23 @@ fn pkcs7_unpad(data: &[u8], block_len: usize) -> Result<&[u8], Error> {
     Ok(&data[..start])
 }
 
-impl MessageEncrypter for CbcMacEncrypter {
-    fn encrypt<'a>(
+impl RecordEncrypter for CbcMacEncrypter {
+    fn encrypt(
         &mut self,
-        msg: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let plain = msg.payload.to_vec();
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let plain = record.payload.to_vec();
         let total_len = self.encrypted_payload_len(plain.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
 
-        let hdr = mac_header(seq, msg.typ, msg.version, plain.len());
-        let mut mac_data = Vec::with_capacity(13 + plain.len());
+        let hdr = make_tls12_aad(seq, record.typ, record.version.encode(), plain.len());
+        let mut mac_data = Vec::with_capacity(hdr.len() + plain.len());
         mac_data.extend_from_slice(&hdr);
         mac_data.extend_from_slice(&plain);
-        let mac = self.alg.compute_mac(&self.mac_key, &mac_data)?;
+        let mac = self
+            .alg
+            .compute_mac(&self.mac_key, &mac_data)?;
 
         let block = self.alg.block_len();
         let mut to_encrypt = Vec::with_capacity(plain.len() + mac.len() + block);
@@ -321,15 +306,16 @@ impl MessageEncrypter for CbcMacEncrypter {
         let mut iv = vec![0u8; self.alg.iv_len()];
         getrandom::getrandom(&mut iv).map_err(|_| Error::General("getrandom failed".into()))?;
 
-        let ct = self.alg.cbc_encrypt(&self.enc_key, &iv, &to_encrypt)?;
-        payload.extend_from_slice(&iv);
-        payload.extend_from_slice(&ct);
+        let ct = self
+            .alg
+            .cbc_encrypt(&self.enc_key, &iv, &to_encrypt)?;
 
-        Ok(EncodedMessage {
-            typ: msg.typ,
-            version: msg.version,
-            payload: payload.into_written(),
-        })
+        let header = encode_record_header(record.typ, record.version, total_len as u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ct);
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -341,59 +327,61 @@ impl MessageEncrypter for CbcMacEncrypter {
     }
 }
 
-impl MessageDecrypter for CbcMacDecrypter {
+impl RecordDecrypter for CbcMacDecrypter {
     fn decrypt<'a>(
         &mut self,
-        mut msg: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
+    ) -> Result<Record<&'a [u8]>, Error> {
         let iv_len = self.alg.iv_len();
         let block = self.alg.block_len();
         let mac_len = self.alg.mac_len();
 
-        if msg.payload.len() < iv_len + block {
-            return Err(Error::DecryptError);
-        }
-
-        let payload: &mut [u8] = &mut msg.payload;
+        let payload: &mut [u8] = &mut record.payload;
         if payload.len() < iv_len + block {
             return Err(Error::DecryptError);
         }
+
         let (iv, ct) = payload.split_at(iv_len);
-        let plain = self.alg.cbc_decrypt(&self.enc_key, iv, ct)?;
+        let plain = self
+            .alg
+            .cbc_decrypt(&self.enc_key, iv, ct)?;
         let unpadded = pkcs7_unpad(&plain, block)?;
         if unpadded.len() < mac_len {
             return Err(Error::DecryptError);
         }
         let (content, mac_got) = unpadded.split_at(unpadded.len() - mac_len);
 
-        let hdr = mac_header(seq, msg.typ, msg.version, content.len());
-        let mut mac_data = Vec::with_capacity(13 + content.len());
+        let hdr = make_tls12_aad(seq, record.typ, record.version.version(), content.len());
+        let mut mac_data = Vec::with_capacity(hdr.len() + content.len());
         mac_data.extend_from_slice(&hdr);
         mac_data.extend_from_slice(content);
-        let mac_exp = self.alg.compute_mac(&self.mac_key, &mac_data)?;
+        let mac_exp = self
+            .alg
+            .compute_mac(&self.mac_key, &mac_data)?;
 
         if bool::from(mac_got.ct_ne(mac_exp.as_slice())) {
             return Err(Error::DecryptError);
         }
 
-        if content.len() > MAX_FRAGMENT_LEN {
+        if content.len() > MAX_FRAGMENT_LEN.get() {
             return Err(Error::PeerSentOversizedRecord);
         }
 
         // Write plaintext to the front of the inbound buffer and shrink.
         let content_len = content.len();
         let content_owned = content.to_vec();
-        let payload: &mut [u8] = &mut msg.payload;
+        let payload: &mut [u8] = &mut record.payload;
         payload[..content_len].copy_from_slice(&content_owned);
-        msg.payload.truncate(content_len);
-        Ok(msg.into_plain_message())
+        record.payload.truncate(content_len);
+        Ok(record.into_plain_record())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::cipher::EncodableVersion;
     use crate::enums::{ContentType, ProtocolVersion};
 
     fn roundtrip(alg: &AesCbcHmac, plain: &[u8]) {
@@ -408,22 +396,26 @@ mod tests {
             .decrypter(&mac_key, &enc_key, &fixed_iv)
             .expect("decrypter");
 
-        let msg = EncodedMessage {
+        let msg = Record {
             typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
             payload: OutboundPlain::from(plain),
         };
-        let mut out = vec![0u8; enc.encrypted_payload_len(plain.len())];
-        let sealed = enc.encrypt(msg, 7, &mut out).expect("encrypt");
-        assert_eq!(sealed.payload.len(), enc.encrypted_payload_len(plain.len()));
+        let total = enc.encrypted_payload_len(plain.len());
+        let mut wire = Vec::new();
+        enc.encrypt(msg, 7, &mut wire)
+            .expect("encrypt");
+        assert_eq!(wire.len(), 5 + total);
 
-        let mut wire = sealed.payload.to_vec();
-        let inbound = EncodedMessage {
+        let mut inbound_wire = wire[5..].to_vec();
+        let inbound = Record {
             typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
-            payload: InboundOpaque(&mut wire),
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            payload: InboundOpaque(&mut inbound_wire),
         };
-        let opened = dec.decrypt(inbound, 7).expect("decrypt");
+        let opened = dec
+            .decrypt(inbound, 7)
+            .expect("decrypt");
         assert_eq!(opened.payload, plain);
     }
 
@@ -464,21 +456,25 @@ mod tests {
         let mac_key = vec![0x11u8; alg.mac_len()];
         let enc_key = vec![0x22u8; alg.enc_key_len()];
         let fixed_iv = vec![0x33u8; alg.iv_len()];
-        let mut enc = alg.encrypter(&mac_key, &enc_key, &fixed_iv).unwrap();
-        let mut dec = alg.decrypter(&mac_key, &enc_key, &fixed_iv).unwrap();
+        let mut enc = alg
+            .encrypter(&mac_key, &enc_key, &fixed_iv)
+            .unwrap();
+        let mut dec = alg
+            .decrypter(&mac_key, &enc_key, &fixed_iv)
+            .unwrap();
         let plain = b"seq sensitive";
-        let msg = EncodedMessage {
+        let msg = Record {
             typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
             payload: OutboundPlain::from(plain.as_slice()),
         };
-        let mut out = vec![0u8; enc.encrypted_payload_len(plain.len())];
-        let sealed = enc.encrypt(msg, 1, &mut out).unwrap();
-        let mut wire = sealed.payload.to_vec();
-        let inbound = EncodedMessage {
+        let mut wire = Vec::new();
+        enc.encrypt(msg, 1, &mut wire).unwrap();
+        let mut inbound_wire = wire[5..].to_vec();
+        let inbound = Record {
             typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
-            payload: InboundOpaque(&mut wire),
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            payload: InboundOpaque(&mut inbound_wire),
         };
         assert!(dec.decrypt(inbound, 2).is_err());
     }

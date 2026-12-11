@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use pki_types::CertificateRevocationListDer;
 use webpki::{
-    CertRevocationList, ExpirationPolicy, ExtendedKeyUsage, RevocationCheckDepth,
+    CertRevocationList, ExpirationPolicy, ExtendedKeyUsage, PathBuilder, RevocationCheckDepth,
     UnknownStatusPolicy,
 };
 
@@ -18,7 +18,7 @@ use crate::server::ServerConfig;
 use crate::sync::Arc;
 use crate::verify::{
     ClientIdentity, ClientVerifier, DistinguishedName, HandshakeSignatureValid, NoClientAuth,
-    PeerVerified, SignatureVerificationInput,
+    SignatureVerificationInput, VerifiedIdentity,
 };
 use crate::webpki::parse_crls;
 use crate::webpki::verify::{ParsedCertificate, verify_tls12_signature, verify_tls13_signature};
@@ -145,11 +145,14 @@ impl ClientVerifierBuilder {
         self
     }
 
-    /// Enforce the CRL nextUpdate field (i.e. expiration)
+    /// Enforce the CRL validity period.
     ///
     /// If CRLs are provided with [`with_crls`][Self::with_crls] and the verification time is
-    /// beyond the time in the CRL nextUpdate field, it is expired and treated as an error condition.
-    /// Overrides the default behavior where expired CRLs are not treated as an error condition.
+    /// before the time in the CRL `thisUpdate` field, or beyond the time in the CRL `nextUpdate`
+    /// field, it is treated as an error condition.
+    ///
+    /// Overrides the default behavior where CRLs outside their validity period are not treated
+    /// as an error condition.
     ///
     /// If no CRLs are provided then this setting has no effect as revocation status checks
     /// are not performed.
@@ -163,12 +166,9 @@ impl ClientVerifierBuilder {
     /// and to determine what to do with anonymous clients that do not respond to the client
     /// certificate authentication offer with a client certificate.
     ///
-    /// If `with_signature_verification_algorithms` was not called on the builder, a default set of
-    /// signature verification algorithms is used, controlled by the selected [`CryptoProvider`].
-    ///
-    /// Once built, the provided `Arc<dyn ClientVerifier>` can be used with a Rustls
+    /// Once built, the created `WebPkiClientVerifier` can be used with a Rustls
     /// [`ServerConfig`] to configure client certificate validation using
-    /// [`with_client_cert_verifier`][ConfigBuilder<ClientConfig, WantsVerifier>::with_client_cert_verifier].
+    /// [`with_client_cert_verifier`][ConfigBuilder<ServerConfig, WantsVerifier>::with_client_cert_verifier].
     ///
     /// # Errors
     /// This function will return a [`VerifierBuilderError`] if:
@@ -195,9 +195,9 @@ impl ClientVerifierBuilder {
 /// A client certificate verifier that uses the `webpki` crate[^1] to perform client certificate
 /// validation.
 ///
-/// It must be created via [`WebPkiClientVerifier::builder()`].
+/// It must be created via [`WebPkiClientVerifier::builder(roots, provider)`].
 ///
-/// Once built, the provided `Arc<dyn ClientVerifier>` can be used with a Rustls [`ServerConfig`]
+/// Once built, a `WebPkiClientVerifier` can be used with a Rustls [`ServerConfig`]
 /// to configure client certificate validation using [`with_client_cert_verifier`][ConfigBuilder<ClientConfig, WantsVerifier>::with_client_cert_verifier].
 ///
 /// Example:
@@ -206,9 +206,9 @@ impl ClientVerifierBuilder {
 /// ```no_run
 /// # use rustls::RootCertStore;
 /// # use rustls::server::WebPkiClientVerifier;
-/// # let DEFAULT_PROVIDER = rustls::crypto::CryptoProvider::get_default().unwrap();
+/// # let provider: std::sync::Arc<rustls::crypto::CryptoProvider> = unreachable!();
 /// # let roots = RootCertStore::empty();
-/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &DEFAULT_PROVIDER)
+/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &provider)
 ///   .build()
 ///   .unwrap();
 /// ```
@@ -218,9 +218,9 @@ impl ClientVerifierBuilder {
 /// ```no_run
 /// # use rustls::RootCertStore;
 /// # use rustls::server::WebPkiClientVerifier;
-/// # let DEFAULT_PROVIDER = rustls::crypto::CryptoProvider::get_default().unwrap();
+/// # let provider: std::sync::Arc<rustls::crypto::CryptoProvider> = unreachable!();
 /// # let roots = RootCertStore::empty();
-/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &DEFAULT_PROVIDER)
+/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &provider)
 ///   .allow_unauthenticated()
 ///   .build()
 ///   .unwrap();
@@ -239,10 +239,10 @@ impl ClientVerifierBuilder {
 /// ```no_run
 /// # use rustls::RootCertStore;
 /// # use rustls::server::WebPkiClientVerifier;
-/// # let DEFAULT_PROVIDER = rustls::crypto::CryptoProvider::get_default().unwrap();
+/// # let provider: std::sync::Arc<rustls::crypto::CryptoProvider> = unreachable!();
 /// # let roots = RootCertStore::empty();
 /// # let crls = Vec::new();
-/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &DEFAULT_PROVIDER)
+/// let client_verifier = WebPkiClientVerifier::builder(roots.into(), &provider)
 ///   .with_crls(crls)
 ///   .build()
 ///   .unwrap();
@@ -280,7 +280,7 @@ impl WebPkiClientVerifier {
     /// Create a new `WebPkiClientVerifier` that disables client authentication. The server will
     /// not offer client authentication and anonymous clients will be accepted.
     ///
-    /// This is in contrast to using `WebPkiClientVerifier::builder().allow_unauthenticated().build()`,
+    /// This is in contrast to using `WebPkiClientVerifier::builder(roots, provider).allow_unauthenticated().build()`,
     /// which will produce a verifier that will offer client authentication, but not require it.
     pub fn no_client_auth() -> Arc<dyn ClientVerifier> {
         Arc::new(NoClientAuth {})
@@ -313,7 +313,7 @@ impl WebPkiClientVerifier {
         Self {
             roots,
             root_hint_subjects,
-            eku_validator: ExtendedKeyUsage::client_auth(),
+            eku_validator: ExtendedKeyUsage::CLIENT_AUTH,
             crls,
             revocation_check_depth,
             unknown_revocation_policy,
@@ -325,7 +325,10 @@ impl WebPkiClientVerifier {
 }
 
 impl ClientVerifier for WebPkiClientVerifier {
-    fn verify_identity(&self, identity: &ClientIdentity<'_>) -> Result<PeerVerified, Error> {
+    fn verify_identity<'a>(
+        &self,
+        identity: &ClientIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
         let certificates = match identity.identity {
             Identity::X509(certificates) => certificates,
             Identity::RawPublicKey(_) => {
@@ -350,18 +353,16 @@ impl ClientVerifier for WebPkiClientVerifier {
             )
         };
 
-        cert.0
-            .verify_for_usage(
-                self.supported_algs.all,
-                &self.roots.roots,
-                &certificates.intermediates,
-                identity.now,
-                &self.eku_validator,
-                revocation,
-                None,
-            )
-            .map_err(pki_error)
-            .map(|_| PeerVerified::assertion())
+        PathBuilder::new(
+            &[&certificates.intermediates],
+            revocation,
+            &self.eku_validator,
+            self.supported_algs.all,
+            &self.roots.roots,
+        )
+        .build(&cert.0, identity.now)
+        .map_err(pki_error)
+        .map(|path| VerifiedIdentity::assertion(identity.identity.clone(), Some(path.not_after())))
     }
 
     fn verify_tls12_signature(

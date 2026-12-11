@@ -31,7 +31,7 @@ use std::sync::Arc;
 use rustls::crypto::Identity;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection, VecInput};
+use rustls::{Connection, ServerConfig, VecInput};
 use rustls_ring::legacy_tls12_provider;
 use rustls_util::Stream;
 
@@ -43,7 +43,9 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let key_file = args
         .next()
         .unwrap_or_else(|| "test-ca/rsa-2048/end.key".into());
-    let bind = args.next().unwrap_or_else(|| "127.0.0.1:4443".into());
+    let bind = args
+        .next()
+        .unwrap_or_else(|| "127.0.0.1:4443".into());
 
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_file)?
         .map(|c| c.map_err(|e| std::io::Error::other(format!("cert: {e}"))))
@@ -65,9 +67,17 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let (mut tcp_stream, peer) = listener.accept()?;
     eprintln!("accepted {peer}");
 
-    let mut conn = ServerConnection::new(Arc::new(config))?;
+    let mut conn = Connection::new(Arc::new(config))?;
     let mut input = VecInput::default();
-    let mut tls = Stream::new(&mut input, &mut conn, &mut tcp_stream);
+    let mut received_plaintext = Vec::new();
+    let mut output = Vec::new();
+    let mut tls = Stream::new(
+        &mut input,
+        &mut received_plaintext,
+        &mut output,
+        &mut conn,
+        &mut tcp_stream,
+    );
 
     // Completes handshake while reading first app data.
     let mut buf = [0u8; 256];
@@ -79,7 +89,13 @@ fn main() -> Result<(), Box<dyn StdError>> {
             .map(|s| format!("{s:?}")),
         &buf[..n]
     );
-    let mut tls = Stream::new(&mut input, &mut conn, &mut tcp_stream);
+    let mut tls = Stream::new(
+        &mut input,
+        &mut received_plaintext,
+        &mut output,
+        &mut conn,
+        &mut tcp_stream,
+    );
     tls.write_all(b"PONG")?;
     tls.flush()?;
     eprintln!("done");

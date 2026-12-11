@@ -25,7 +25,7 @@ use crate::{ClientConfig, ServerConfig};
 /// This can be selected by passing in `rustls_aws_lc_rs::DEFAULT_PROVIDER`,
 /// which includes safe defaults for cipher suites and protocol versions.
 ///
-/// After choosing the `CryptoProvider`, you must choose (a) how to verify certificates and (b) what certificates
+/// After choosing the [`CryptoProvider`], you must choose (a) how to verify certificates and (b) what certificates
 /// (if any) to send to the peer. The methods to do this are specific to whether you're building a ClientConfig
 /// or a ServerConfig, as tracked by the [`ConfigSide`] type parameter on the various impls of ConfigBuilder.
 ///
@@ -43,7 +43,7 @@ use crate::{ClientConfig, ServerConfig};
 /// or disabled using one of:
 /// - [`ConfigBuilder::with_no_client_auth`] - to not send client authentication (most common)
 /// - [`ConfigBuilder::with_client_auth_cert`] - to always send a specific certificate
-/// - [`ConfigBuilder::with_server_credential_resolver`] - to send a certificate chosen dynamically
+/// - [`ConfigBuilder::with_client_credential_resolver`] - to send a certificate chosen dynamically
 ///
 /// For example:
 ///
@@ -122,7 +122,6 @@ use crate::{ClientConfig, ServerConfig};
 /// [`ConfigBuilder<ServerConfig, WantsVerifier>`]: struct.ConfigBuilder.html#impl-6
 /// [`WantsClientCert`]: crate::client::WantsClientCert
 /// [`WantsServerCert`]: crate::server::WantsServerCert
-/// [`CryptoProvider::get_default`]: crate::crypto::CryptoProvider::get_default
 /// [`DangerousClientConfigBuilder::with_custom_certificate_verifier`]: crate::client::danger::DangerousClientConfigBuilder::with_custom_certificate_verifier
 #[derive(Clone)]
 pub struct ConfigBuilder<Side: ConfigSide, State> {

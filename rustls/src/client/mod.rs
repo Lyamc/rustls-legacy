@@ -1,45 +1,50 @@
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::Deref;
 use core::time::Duration;
 
 use pki_types::UnixTime;
 use zeroize::Zeroizing;
 
+use crate::compress;
 use crate::crypto::cipher::Payload;
-use crate::crypto::{CipherSuite, CryptoProvider, Identity, SelectedCredential, SignatureScheme};
+use crate::crypto::kx::NamedGroup;
+use crate::crypto::{CipherSuite, CryptoProvider, SelectedCredential, SignatureScheme};
 use crate::enums::{ApplicationProtocol, CertificateType};
 use crate::error::{ApiMisuse, Error, InvalidMessage};
-use crate::log::{debug, trace};
 use crate::msgs::{
-    CertificateChain, Codec, ExtensionType, MaybeEmpty, NewSessionTicketPayloadTls13, Reader,
-    ServerExtensions, SessionId, SizedPayload,
+    CertificateChain, Codec, ExtensionType, MAX_TICKET_LIFETIME, MaybeEmpty,
+    NewSessionTicketPayloadTls13, Reader, SessionId, SizedPayload,
 };
 use crate::sync::Arc;
-use crate::verify::DistinguishedName;
+use crate::tls12::Tls12CipherSuite;
+use crate::tls13::Tls13ProtocolSuite;
+use crate::tracing::{debug, trace};
+use crate::verify::{DistinguishedName, VerifiedIdentity};
 #[cfg(feature = "webpki")]
 pub use crate::webpki::{
     ServerVerifierBuilder, VerifierBuilderError, WebPkiServerVerifier,
     verify_identity_signed_by_trust_anchor, verify_server_name,
 };
-use crate::{Tls12CipherSuite, Tls13CipherSuite, compress};
 
 mod config;
 pub use config::{
-    ClientConfig, ClientCredentialResolver, ClientSessionKey, ClientSessionStore,
+    AlpnPolicy, ClientConfig, ClientCredentialResolver, ClientSessionKey, ClientSessionStore,
     CredentialRequest, Resumption, TicketRequest, Tls12Resumption, WantsClientCert,
 };
 
 mod connection;
-pub use connection::{ClientConnection, ClientConnectionBuilder, ClientSide, WriteEarlyData};
+pub use connection::{ClientConnectionBuilder, ClientHandshake, ClientSide, WriteEarlyData};
 
 mod ech;
 pub use ech::{EchConfig, EchGreaseConfig, EchMode, EchStatus};
 
 mod handy;
+#[cfg(feature = "std")]
 pub use handy::ClientSessionMemoryCache;
 
 mod hs;
-pub(crate) use hs::ClientHandler;
+pub(crate) use hs::{ClientHandler, ClientState};
 
 mod tls12;
 pub(crate) use tls12::TLS12_HANDLER;
@@ -51,8 +56,7 @@ pub(crate) use tls13::TLS13_HANDLER;
 pub mod danger {
     pub use super::config::danger::{DangerousClientConfig, DangerousClientConfigBuilder};
     pub use crate::verify::{
-        HandshakeSignatureValid, PeerVerified, ServerIdentity, ServerVerifier,
-        SignatureVerificationInput,
+        HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
     };
 }
 
@@ -86,7 +90,10 @@ impl Retrieved<&Tls13Session> {
             .retrieved_at
             .as_secs()
             .saturating_sub(self.value.common.epoch);
-        let age_millis = age_secs as u32 * 1000;
+        // nb. tickets have an upper age limit of ~7 days, well short of the 49 days here
+        let age_millis = u32::try_from(age_secs)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(1000);
         age_millis.wrapping_add(self.value.age_add)
     }
 }
@@ -94,11 +101,10 @@ impl Retrieved<&Tls13Session> {
 impl<T: Deref<Target = ClientSessionCommon>> Retrieved<T> {
     pub(crate) fn has_expired(&self) -> bool {
         let common = &*self.value;
-        common.lifetime != Duration::ZERO
-            && common
-                .epoch
-                .saturating_add(common.lifetime.as_secs())
-                < self.retrieved_at.as_secs()
+        common
+            .epoch
+            .saturating_add(common.lifetime.as_secs())
+            < self.retrieved_at.as_secs()
     }
 }
 
@@ -111,18 +117,19 @@ impl<T> Deref for Retrieved<T> {
 }
 
 /// A stored TLS 1.3 client session value.
-#[derive(Debug)]
 pub struct Tls13Session {
-    suite: &'static Tls13CipherSuite,
+    suite: Tls13ProtocolSuite,
     secret: Zeroizing<SizedPayload<'static, u8>>,
     pub(crate) age_add: u32,
     max_early_data_size: u32,
     pub(crate) common: ClientSessionCommon,
     quic_params: SizedPayload<'static, u16, MaybeEmpty>,
+    alpn: Option<ApplicationProtocol<'static>>,
 }
 
 impl Tls13Session {
     /// Decode a ticket from the given bytes.
+    #[cfg(test)]
     pub fn from_slice(bytes: &[u8], provider: &CryptoProvider) -> Result<Self, Error> {
         Reader::new(bytes).all("Tls13Session", |reader| {
             let suite = CipherSuite::read(reader)?;
@@ -133,12 +140,16 @@ impl Tls13Session {
                 .ok_or(ApiMisuse::ResumingFromUnknownCipherSuite(suite))?;
 
             Ok(Self {
-                suite: *suite,
+                suite: Tls13ProtocolSuite::Tcp(suite),
                 secret: Zeroizing::new(SizedPayload::<u8>::read(reader)?.into_owned()),
                 age_add: u32::read(reader)?,
                 max_early_data_size: u32::read(reader)?,
                 common: ClientSessionCommon::read(reader)?,
                 quic_params: SizedPayload::<u16, MaybeEmpty>::read(reader)?.into_owned(),
+                alpn: match u8::read(reader)? {
+                    1 => Some(ApplicationProtocol::read(reader)?.to_owned()),
+                    _ => None,
+                },
             })
         })
     }
@@ -166,20 +177,31 @@ impl Tls13Session {
             quic_params: input
                 .quic_params
                 .unwrap_or_else(|| SizedPayload::from(Payload::new(Vec::new()))),
+            alpn: input.alpn,
         }
     }
 
     /// Encode this ticket into `buf` for persistence.
     pub fn encode(&self, buf: &mut Vec<u8>) {
-        self.suite.common.suite.encode(buf);
+        self.suite
+            .suite()
+            .common
+            .suite
+            .encode(buf);
         self.secret.encode(buf);
         buf.extend_from_slice(&self.age_add.to_be_bytes());
         buf.extend_from_slice(&self.max_early_data_size.to_be_bytes());
         self.common.encode(buf);
         self.quic_params.encode(buf);
+        if let Some(alpn) = &self.alpn {
+            1u8.encode(buf);
+            alpn.encode(buf);
+        } else {
+            0u8.encode(buf);
+        }
     }
 
-    /// Test only: replace `max_early_data_size` with `new`
+    /// Test only: CAS `max_early_data_size` from `expected` to `desired`
     #[doc(hidden)]
     pub fn _reset_max_early_data_size(&mut self, expected: u32, desired: u32) {
         assert_eq!(
@@ -204,16 +226,39 @@ impl Deref for Tls13Session {
     }
 }
 
+impl fmt::Debug for Tls13Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            suite,
+            secret: _,
+            age_add,
+            max_early_data_size,
+            common,
+            quic_params,
+            alpn,
+        } = self;
+        f.debug_struct("Tls13Session")
+            .field("suite", suite)
+            .field("age_add", age_add)
+            .field("max_early_data_size", max_early_data_size)
+            .field("common", common)
+            .field("quic_params", quic_params)
+            .field("alpn", alpn)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A "template" for future TLS1.3 client session values.
 #[derive(Clone)]
 pub(crate) struct Tls13ClientSessionInput {
-    pub(crate) suite: &'static Tls13CipherSuite,
-    pub(crate) peer_identity: Identity<'static>,
+    pub(crate) suite: Tls13ProtocolSuite,
+    pub(crate) peer_identity: VerifiedIdentity<'static>,
     pub(crate) quic_params: Option<SizedPayload<'static, u16, MaybeEmpty>>,
+    pub(crate) alpn: Option<ApplicationProtocol<'static>>,
 }
 
 /// A stored TLS 1.2 client session value.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Tls12Session {
     suite: &'static Tls12CipherSuite,
     pub(crate) session_id: SessionId,
@@ -253,7 +298,7 @@ impl Tls12Session {
         session_id: SessionId,
         ticket: Arc<SizedPayload<'static, u16, MaybeEmpty>>,
         master_secret: &[u8; 48],
-        peer_identity: Identity<'static>,
+        peer_identity: VerifiedIdentity<'static>,
         time_now: UnixTime,
         lifetime: Duration,
         extended_ms: bool,
@@ -291,13 +336,31 @@ impl Deref for Tls12Session {
     }
 }
 
+impl fmt::Debug for Tls12Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            suite,
+            session_id,
+            master_secret: _,
+            extended_ms,
+            common,
+        } = self;
+        f.debug_struct("Tls12Session")
+            .field("suite", suite)
+            .field("session_id", session_id)
+            .field("extended_ms", extended_ms)
+            .field("common", common)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Common data for stored client sessions.
 #[derive(Debug, Clone)]
 pub struct ClientSessionCommon {
     pub(crate) ticket: Arc<SizedPayload<'static, u16>>,
     pub(crate) epoch: u64,
     lifetime: Duration,
-    peer_identity: Arc<Identity<'static>>,
+    peer_identity: Arc<VerifiedIdentity<'static>>,
 }
 
 impl ClientSessionCommon {
@@ -305,17 +368,35 @@ impl ClientSessionCommon {
         ticket: Arc<SizedPayload<'static, u16>>,
         time_now: UnixTime,
         lifetime: Duration,
-        peer_identity: Identity<'static>,
+        peer_identity: VerifiedIdentity<'static>,
     ) -> Self {
+        // A TLS 1.2 session id, or a ticket with no lifetime hint, has no
+        // lifetime of its own: bound it like a ticket, see RFC 5246 appendix F.1.4.
+        let epoch = time_now.as_secs();
+        let mut lifetime = match lifetime.is_zero() {
+            true => MAX_TICKET_LIFETIME,
+            false => Ord::min(lifetime, MAX_TICKET_LIFETIME),
+        };
+        if let Some(identity_expiry) = peer_identity.expiry {
+            lifetime = Ord::min(
+                lifetime,
+                Duration::from_secs(
+                    identity_expiry
+                        .as_secs()
+                        .saturating_sub(epoch),
+                ),
+            );
+        };
+
         Self {
             ticket,
-            epoch: time_now.as_secs(),
-            lifetime: Ord::min(lifetime, MAX_TICKET_LIFETIME),
+            epoch,
+            lifetime,
             peer_identity: Arc::new(peer_identity),
         }
     }
 
-    pub(crate) fn peer_identity(&self) -> &Identity<'static> {
+    pub(crate) fn peer_identity(&self) -> &VerifiedIdentity<'static> {
         &self.peer_identity
     }
 
@@ -337,7 +418,7 @@ impl<'a> Codec<'a> for ClientSessionCommon {
             ticket: Arc::new(SizedPayload::read(r)?.into_owned()),
             epoch: u64::read(r)?,
             lifetime: Duration::from_secs(u64::read(r)?),
-            peer_identity: Arc::new(Identity::read(r)?.into_owned()),
+            peer_identity: Arc::new(VerifiedIdentity::read(r)?.into_owned()),
         })
     }
 }
@@ -362,6 +443,8 @@ struct ClientHelloDetails {
     sent_extensions: Vec<ExtensionType>,
     extension_order_seed: u16,
     offered_cert_compression: bool,
+    offered_cipher_suites: Vec<CipherSuite>,
+    offered_key_shares: Vec<NamedGroup>,
 }
 
 impl ClientHelloDetails {
@@ -371,22 +454,17 @@ impl ClientHelloDetails {
             sent_extensions: Vec::new(),
             extension_order_seed,
             offered_cert_compression: false,
+            offered_cipher_suites: Vec::new(),
+            offered_key_shares: Vec::new(),
         }
     }
 
     fn server_sent_unsolicited_extensions(
         &self,
-        received_exts: &ServerExtensions<'_>,
+        received_exts: impl Iterator<Item = ExtensionType>,
         allowed_unsolicited: &[ExtensionType],
     ) -> bool {
-        let mut extensions = received_exts.collect_used();
-        extensions.extend(
-            received_exts
-                .unknown_extensions
-                .iter()
-                .map(|ext| ExtensionType::from(*ext)),
-        );
-        for ext_type in extensions {
+        for ext_type in received_exts {
             if !self.sent_extensions.contains(&ext_type) && !allowed_unsolicited.contains(&ext_type)
             {
                 trace!("Unsolicited extension {ext_type:?}");
@@ -417,7 +495,7 @@ impl ClientAuthDetails {
         signature_schemes: &[SignatureScheme],
         auth_context_tls13: Option<Vec<u8>>,
         compressor: Option<&'static dyn compress::CertCompressor>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let server_hello = CredentialRequest {
             negotiated_type,
             root_hint_subjects: root_hint_subjects.unwrap_or_default(),
@@ -425,17 +503,74 @@ impl ClientAuthDetails {
         };
 
         if let Some(credentials) = resolver.resolve(&server_hello) {
+            if credentials.identity.certificate_type() != negotiated_type {
+                return Err(ApiMisuse::UnofferedCertificateType.into());
+            }
+
             debug!("Attempting client auth");
-            return Self::Verify {
+            return Ok(Self::Verify {
                 credentials,
                 auth_context_tls13,
                 compressor,
-            };
+            });
         }
 
         debug!("Client auth requested but no cert/sigscheme available");
-        Self::Empty { auth_context_tls13 }
+        Ok(Self::Empty { auth_context_tls13 })
     }
 }
 
-static MAX_TICKET_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use pki_types::SubjectPublicKeyInfoDer;
+
+    use super::*;
+    use crate::crypto::{Identity, TEST_PROVIDER, tls12_suite};
+
+    #[test]
+    fn debug_of_session_types() {
+        let tls12 = Tls12Session::new(
+            tls12_suite(CipherSuite(0xff12), &TEST_PROVIDER),
+            SessionId::empty(),
+            Arc::new(SizedPayload::empty()),
+            &[0xa5; 48],
+            VerifiedIdentity::assertion(
+                Identity::RawPublicKey(SubjectPublicKeyInfoDer::from(&b"spki"[..])),
+                None,
+            ),
+            UnixTime::since_unix_epoch(Duration::from_secs(1)),
+            Duration::from_secs(2),
+            true,
+        );
+        assert_eq!(
+            format!("{tls12:?}"),
+            "Tls12Session { suite: Tls12CipherSuite { suite: 0xff12, .. }, session_id: , extended_ms: true, common: ClientSessionCommon { ticket: , epoch: 1, lifetime: 2s, peer_identity: VerifiedIdentity { identity: RawPublicKey(SubjectPublicKeyInfoDer(0x73706b69)), expiry: None } }, .. }"
+        );
+
+        let tls13 = Tls13Session::new(
+            &NewSessionTicketPayloadTls13::new(
+                Duration::from_secs(2),
+                3,
+                [4u8; 32],
+                Vec::from([5]),
+            ),
+            Tls13ClientSessionInput {
+                suite: Tls13ProtocolSuite::Tcp(TEST_PROVIDER.tls13_cipher_suites[0]),
+                peer_identity: VerifiedIdentity::assertion(
+                    Identity::RawPublicKey(SubjectPublicKeyInfoDer::from(&b"spki"[..])),
+                    None,
+                ),
+                quic_params: None,
+                alpn: None,
+            },
+            &[0xa5; 32],
+            UnixTime::since_unix_epoch(Duration::from_secs(1)),
+        );
+        assert_eq!(
+            format!("{tls13:?}"),
+            "Tls13Session { suite: Tcp(Tls13CipherSuite { suite: 0xff13, .. }), age_add: 3, max_early_data_size: 0, common: ClientSessionCommon { ticket: 05, epoch: 1, lifetime: 2s, peer_identity: VerifiedIdentity { identity: RawPublicKey(SubjectPublicKeyInfoDer(0x73706b69)), expiry: None } }, quic_params: , alpn: None, .. }"
+        );
+    }
+}

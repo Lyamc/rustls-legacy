@@ -12,8 +12,6 @@ pub(crate) mod async_io {
     use std::io;
     use std::rc::Rc;
 
-    use async_trait::async_trait;
-
     /// Block on a future that should complete in a single poll.
     ///
     /// Safe to use when the underlying futures are blocking (e.g. waiting for an IO operation to
@@ -100,21 +98,18 @@ pub(crate) mod async_io {
     }
 
     /// Read bytes asynchronously
-    #[async_trait(?Send)]
     pub(crate) trait AsyncRead {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
         async fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()>;
     }
 
     /// Write bytes asynchronously
-    #[async_trait(?Send)]
     pub(crate) trait AsyncWrite {
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
         async fn flush(&mut self) -> io::Result<()>;
     }
 
     // Blocking implementation of AsyncRead for files (used to read from stdin)
-    #[async_trait(?Send)]
     impl AsyncRead for File {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             io::Read::read(self, buf)
@@ -126,7 +121,6 @@ pub(crate) mod async_io {
     }
 
     // Blocking implementation of AsyncWrite for files (used to write to stdout)
-    #[async_trait(?Send)]
     impl AsyncWrite for File {
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
             io::Write::write_all(self, buf)
@@ -176,7 +170,6 @@ pub(crate) mod async_io {
         }
     }
 
-    #[async_trait(?Send)]
     impl AsyncRead for AsyncReceiver {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             AsyncPipeReadFuture {
@@ -196,7 +189,6 @@ pub(crate) mod async_io {
         }
     }
 
-    #[async_trait(?Send)]
     impl AsyncWrite for AsyncSender {
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
             AsyncPipeWriteFuture {
@@ -363,10 +355,7 @@ pub(crate) mod transport {
     //! but that doesn't matter (we are measuring performance differences, and overhead is automatically
     //! ignored as long as it remains constant).
 
-    use std::io::{Cursor, Read, Write};
-
-    use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-    use rustls::{ClientConnection, Connection, ServerConnection, VecInput};
+    use rustls::{ClientSide, Connection, ServerSide, SideData, SliceInput, Tcp};
 
     use super::async_io::{AsyncRead, AsyncWrite};
 
@@ -378,35 +367,20 @@ pub(crate) mod transport {
     ///
     /// The receiving end should use [`read_handshake_message`] to process the transmission.
     pub(crate) async fn send_handshake_message(
-        conn: &mut impl Connection,
-        writer: &mut dyn AsyncWrite,
-        buf: &mut [u8],
+        output: &mut Vec<u8>,
+        writer: &mut impl AsyncWrite,
     ) -> anyhow::Result<()> {
-        // Write all bytes the connection wants to send to an intermediate buffer
-        let mut written = 0;
-        while conn.wants_write() {
-            if written >= buf.len() {
-                anyhow::bail!(
-                    "Not enough space in buffer for outgoing message (buf len = {})",
-                    buf.len()
-                );
-            }
-
-            written += conn.write_tls(&mut &mut buf[written..])?;
-        }
-
-        if written == 0 {
+        if output.is_empty() {
             return Ok(());
         }
 
         // Write the whole buffer in one go, preceded by its length
-        let mut length_buf = Vec::with_capacity(4);
-        length_buf.write_u32::<BigEndian>(written as u32)?;
-        writer.write_all(&length_buf).await?;
         writer
-            .write_all(&buf[..written])
+            .write_all(&(output.len() as u32).to_be_bytes())
             .await?;
+        writer.write_all(output).await?;
         writer.flush().await?;
+        output.clear();
 
         Ok(())
     }
@@ -416,9 +390,9 @@ pub(crate) mod transport {
     /// Used in combination with [`send_handshake_message`] (see that function's documentation for
     /// more details).
     pub(crate) async fn read_handshake_message(
-        input: &mut VecInput,
-        conn: &mut impl Connection,
-        reader: &mut dyn AsyncRead,
+        output: &mut Vec<u8>,
+        conn: &mut Connection<impl SideData, Tcp>,
+        reader: &mut impl AsyncRead,
         buf: &mut [u8],
     ) -> anyhow::Result<usize> {
         // Read the length of the message to an intermediate buffer and parse it
@@ -426,7 +400,7 @@ pub(crate) mod transport {
         reader
             .read_exact(&mut length_buf)
             .await?;
-        let length = Cursor::new(length_buf).read_u32::<BigEndian>()? as usize;
+        let length = u32::from_be_bytes(length_buf) as usize;
 
         // Read the rest of the message to an intermediate buffer
         if length >= buf.len() {
@@ -441,9 +415,18 @@ pub(crate) mod transport {
             .await?;
 
         // Feed the data to rustls
-        let in_memory_reader = &mut &buf[..length];
-        while input.read(in_memory_reader)? != 0 {
-            conn.process_new_packets(input)?;
+        let mut input = SliceInput::new(&mut buf[..length]);
+        let mut iter = conn.read_tls(&mut input, output);
+        while let Some(result) = iter.next_payload() {
+            result?;
+        }
+        drop(iter);
+
+        let used = input.into_used();
+        if used != length {
+            anyhow::bail!(
+                "handshake message contained a partial record ({used} of {length} bytes used)"
+            );
         }
 
         Ok(length)
@@ -453,52 +436,42 @@ pub(crate) mod transport {
     ///
     /// Returns the amount of plaintext bytes received.
     pub(crate) async fn read_plaintext_to_end_bounded(
-        input: &mut VecInput,
-        client: &mut ClientConnection,
-        reader: &mut dyn AsyncRead,
+        output: &mut Vec<u8>,
+        client: &mut Connection<ClientSide, Tcp>,
+        reader: &mut impl AsyncRead,
     ) -> anyhow::Result<usize> {
         let mut chunk_buf = [0u8; 262_144];
-        let mut plaintext_buf = [0u8; 262_144];
+        let mut filled = 0;
         let mut total_plaintext_bytes_read = 0;
 
         loop {
-            // Read until the whole chunk is received
-            let mut chunk_buf_end = 0;
-            while chunk_buf_end != chunk_buf.len() {
+            let start = filled;
+            while filled != chunk_buf.len() {
                 let read = reader
-                    .read(&mut chunk_buf[chunk_buf_end..])
+                    .read(&mut chunk_buf[filled..])
                     .await?;
                 if read == 0 {
                     // Stream closed
                     break;
                 }
-
-                chunk_buf_end += read;
+                filled += read;
             }
 
-            if chunk_buf_end == 0 {
+            if filled == start {
                 // Stream closed
                 break;
             }
 
-            // Load the buffer's bytes into rustls
-            let mut chunk_buf_offset = 0;
-            while chunk_buf_offset < chunk_buf_end {
-                let read = input.read(&mut &chunk_buf[chunk_buf_offset..chunk_buf_end])?;
-                chunk_buf_offset += read;
-
-                // Process packets to free space in the message buffer
-                let state = client.process_new_packets(input)?;
-                let available_plaintext_bytes = state.plaintext_bytes_to_read();
-                let mut plaintext_bytes_read = 0;
-                while plaintext_bytes_read < available_plaintext_bytes {
-                    plaintext_bytes_read += client
-                        .reader()
-                        .read(&mut plaintext_buf)?;
-                }
-
-                total_plaintext_bytes_read += plaintext_bytes_read;
+            let mut input = SliceInput::new(&mut chunk_buf[..filled]);
+            let mut iter = client.read_tls(&mut input, output);
+            while let Some(result) = iter.next_payload() {
+                total_plaintext_bytes_read += result?.bytes().len();
             }
+            drop(iter);
+
+            let used = input.into_used();
+            chunk_buf.copy_within(used..filled, 0);
+            filled -= used;
         }
 
         Ok(total_plaintext_bytes_read)
@@ -506,25 +479,22 @@ pub(crate) mod transport {
 
     /// Writes a plaintext of size `plaintext_size`, using a bounded amount of memory
     pub(crate) async fn write_all_plaintext_bounded(
-        server: &mut ServerConnection,
-        writer: &mut dyn AsyncWrite,
+        server: &mut Connection<ServerSide, Tcp>,
+        output: &mut Vec<u8>,
+        writer: &mut impl AsyncWrite,
         plaintext_size: usize,
     ) -> anyhow::Result<()> {
-        let mut send_buf = [0u8; 262_144];
+        let send_buf = [0u8; 262_144];
         assert_eq!(plaintext_size % send_buf.len(), 0);
         let iterations = plaintext_size / send_buf.len();
 
         for _ in 0..iterations {
-            server.writer().write_all(&send_buf)?;
+            server.write((&send_buf).into(), output)?;
 
-            // Empty the server's buffer, so we can re-fill it in the next iteration
-            while server.wants_write() {
-                let written = server.write_tls(&mut send_buf.as_mut())?;
-                writer
-                    .write_all(&send_buf[..written])
-                    .await?;
-                writer.flush().await?;
-            }
+            // Empty the output buffer, so we can re-fill it in the next iteration
+            writer.write_all(output).await?;
+            writer.flush().await?;
+            output.clear();
         }
 
         Ok(())

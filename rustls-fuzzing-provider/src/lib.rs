@@ -5,9 +5,9 @@ use std::sync::Arc;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerVerifier;
 use rustls::crypto::cipher::{
-    AeadKey, EncodedMessage, EncryptBuffer, InboundOpaque, Iv, KeyBlockShape, MessageDecrypter,
-    MessageEncrypter, OutboundPlain, Tls12AeadAlgorithm, Tls13AeadAlgorithm,
-    UnsupportedOperationError,
+    AeadKey, InboundOpaque, Iv, KeyBlockShape, OutboundPlain, Record, RecordDecrypter,
+    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
+    encode_record_header,
 };
 use rustls::crypto::kx::{
     KeyExchangeAlgorithm, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup,
@@ -17,7 +17,7 @@ use rustls::crypto::{
     SelectedCredential, SignatureScheme, TicketProducer, WebPkiSupportedAlgorithms, hash, tls12,
     tls13,
 };
-use rustls::enums::{ContentType, ProtocolVersion};
+use rustls::enums::ContentType;
 use rustls::error::{PeerIncompatible, PeerMisbehaved};
 use rustls::pki_types::{
     AlgorithmIdentifier, CertificateDer, FipsStatus, InvalidSignature, PrivateKeyDer,
@@ -269,11 +269,11 @@ const KX_SHARED_SECRET: &[u8] = b"KxSharedSecretKxSharedSecret";
 struct Aead;
 
 impl Tls13AeadAlgorithm for Aead {
-    fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn RecordEncrypter> {
         Box::new(Tls13Cipher)
     }
 
-    fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn RecordDecrypter> {
         Box::new(Tls13Cipher)
     }
 
@@ -291,11 +291,11 @@ impl Tls13AeadAlgorithm for Aead {
 }
 
 impl Tls12AeadAlgorithm for Aead {
-    fn encrypter(&self, _key: AeadKey, _iv: &[u8], _: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, _key: AeadKey, _iv: &[u8], _: &[u8]) -> Box<dyn RecordEncrypter> {
         Box::new(Tls12Cipher)
     }
 
-    fn decrypter(&self, _key: AeadKey, _iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, _key: AeadKey, _iv: &[u8]) -> Box<dyn RecordDecrypter> {
         Box::new(Tls12Cipher)
     }
 
@@ -320,35 +320,35 @@ impl Tls12AeadAlgorithm for Aead {
 
 struct Tls13Cipher;
 
-impl MessageEncrypter for Tls13Cipher {
-    fn encrypt<'a>(
+impl RecordEncrypter for Tls13Cipher {
+    fn encrypt(
         &mut self,
-        m: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(m.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        out.extend_from_slice(&encode_record_header(
+            ContentType::ApplicationData,
+            record.version,
+            total_len as u16,
+        ));
 
-        payload.extend_from_chunks(&m.payload);
-        payload.extend_from_slice(&m.typ.to_array());
+        let offs = out.len();
+        record.payload.copy_to_vec(out);
+        out.extend_from_slice(&record.typ.to_array());
 
-        for (p, mask) in payload
-            .as_mut()
+        for (p, mask) in out[offs..]
             .iter_mut()
             .zip(AEAD_MASK.iter().cycle())
         {
             *p ^= *mask;
         }
 
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.extend_from_slice(AEAD_TAG);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(AEAD_TAG);
 
-        Ok(EncodedMessage {
-            typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
-            payload: payload.into_written(),
-        })
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -356,13 +356,13 @@ impl MessageEncrypter for Tls13Cipher {
     }
 }
 
-impl MessageDecrypter for Tls13Cipher {
+impl RecordDecrypter for Tls13Cipher {
     fn decrypt<'a>(
         &mut self,
-        mut m: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &mut m.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
 
         let mut expected_tag = vec![];
         expected_tag.extend_from_slice(&seq.to_be_bytes());
@@ -384,39 +384,40 @@ impl MessageDecrypter for Tls13Cipher {
             *p ^= *mask;
         }
 
-        m.into_tls13_unpadded_message()
+        record.into_tls13_unpadded_record()
     }
 }
 
 struct Tls12Cipher;
 
-impl MessageEncrypter for Tls12Cipher {
-    fn encrypt<'a>(
+impl RecordEncrypter for Tls12Cipher {
+    fn encrypt(
         &mut self,
-        m: EncodedMessage<OutboundPlain<'_>>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &'a mut [u8],
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let total_len = self.encrypted_payload_len(m.payload.len());
-        let mut payload = EncryptBuffer::new(out, total_len)?;
-        payload.extend_from_chunks(&m.payload);
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        out.extend_from_slice(&encode_record_header(
+            record.typ,
+            record.version,
+            total_len as u16,
+        ));
 
-        for (p, mask) in payload
-            .as_mut()
+        let offs = out.len();
+        record.payload.copy_to_vec(out);
+
+        for (o, m) in out[offs..]
             .iter_mut()
             .zip(AEAD_MASK.iter().cycle())
         {
-            *p ^= *mask;
+            *o ^= *m;
         }
 
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.extend_from_slice(AEAD_TAG);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(AEAD_TAG);
 
-        Ok(EncodedMessage {
-            typ: m.typ,
-            version: m.version,
-            payload: payload.into_written(),
-        })
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -424,13 +425,13 @@ impl MessageEncrypter for Tls12Cipher {
     }
 }
 
-impl MessageDecrypter for Tls12Cipher {
+impl RecordDecrypter for Tls12Cipher {
     fn decrypt<'a>(
         &mut self,
-        mut m: EncodedMessage<InboundOpaque<'a>>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<EncodedMessage<&'a [u8]>, Error> {
-        let payload = &mut m.payload;
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
 
         let mut expected_tag = vec![];
         expected_tag.extend_from_slice(&seq.to_be_bytes());
@@ -452,7 +453,7 @@ impl MessageDecrypter for Tls12Cipher {
             *p ^= *mask;
         }
 
-        Ok(m.into_plain_message())
+        Ok(record.into_plain_record())
     }
 }
 

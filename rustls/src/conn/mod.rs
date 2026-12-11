@@ -1,161 +1,172 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt::{self, Debug};
-use core::ops::{Deref, DerefMut};
-use std::io::{self, BufRead, Read};
+use core::fmt;
+use core::ops::Deref;
 
 use kernel::KernelConnection;
-use pki_types::FipsStatus;
 
+use crate::client::ClientSide;
 use crate::common_state::{
-    CommonState, ConnectionOutput, ConnectionOutputs, Event, Output, OutputEvent,
+    CommonState, ConnectionOutput, ConnectionOutputs, Event, Output, OutputEvent, UnborrowedPayload,
 };
+use crate::crypto::VerifiedIdentity;
+use crate::crypto::cipher::{OutboundPlain, Payload};
 use crate::error::{ApiMisuse, Error};
 use crate::kernel::KernelState;
 use crate::msgs::{Delocator, Message, Random, ServerExtensionsInput};
-use crate::quic::QuicOutput;
+use crate::quic::{self, QuicOutput};
 use crate::server::{ChooseConfig, ServerConfig, ServerSide};
 use crate::suites::{ExtractedSecrets, PartiallyExtractedSecrets};
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleTrafficSend;
-use crate::vecbuf::ChunkVecBuffer;
 
 // pub so that it can be re-exported from the crate root
 pub mod kernel;
 
+mod handshake;
+pub use handshake::{Accepted, Tcp, Transport, VerifyPeerIdentity};
+pub(crate) use handshake::{ClientNext, Processed, ServerNext, sealed};
+
 mod receive;
-pub(crate) use receive::{Input, MessageIter, ReceivePath, TrafficTemperCounters};
+pub(crate) use receive::{
+    DataKind, Input, MessageIter, MessageIterMode, ReceivePath, TrafficTemperCounters,
+};
 pub use receive::{SliceInput, TlsInputBuffer, VecInput};
 
 mod send;
-use send::DEFAULT_BUFFER_LIMIT;
-pub use send::WrittenInto;
-pub(crate) use send::{SendOutput, SendPath};
+pub(crate) use send::{Encrypter, SendOutput, SendPath};
 
+#[cfg(feature = "std")]
 pub(crate) mod split;
+#[cfg(feature = "std")]
 use split::SplitConnection;
 
-use crate::crypto::cipher::OutboundPlain;
+/// A TLS connection, parametrized by the side ([`ClientSide`] or [`ServerSide`]).
+///
+/// This is one of the core abstractions of the rustls API. It represents a single connection
+/// to a peer, and holds all the state associated with that connection. Note that it does
+/// not hold any IO objects: the application is responsible for reading and writing TLS records.
+///
+/// This object is generic over the `Side` type parameter, which must be either [`ClientSide`]
+/// or [`ServerSide`]. While most of the API for a connection is shared between both types, some
+/// API is asymmetric, which is reflected by the type parameter. As such, some methods
+/// (including constructors) are specific on the `Side` type. See the implementations
+/// for [`ClientSide`](#impl-Connection<ClientSide>) and [`ServerSide`](#impl-Connection<ServerSide>) below.
+///
+/// [`ClientSide`]: crate::client::ClientSide
+/// [`ServerSide`]: crate::server::ServerSide
+pub struct Connection<Side: SideData, T: Transport> {
+    pub(crate) state: Result<Side::State, Error>,
+    pub(crate) side: Side,
+    pub(crate) common: CommonState,
+    pub(crate) transport: T,
+}
 
-/// A trait generalizing over buffered client or server connections.
-pub trait Connection: Debug + Deref<Target = ConnectionOutputs> {
-    /// Writes TLS messages to `wr`.
-    ///
-    /// On success, this function returns `Ok(n)` where `n` is a number of bytes written to `wr`
-    /// (after encoding and encryption).
-    ///
-    /// After this function returns, the connection buffer may not yet be fully flushed. The
-    /// [`Self::wants_write()`] function can be used to check if the output buffer is
-    /// empty.
-    fn write_tls(&mut self, wr: &mut dyn io::Write) -> Result<usize, io::Error>;
+impl<Side: SideData, T: Transport> Connection<Side, T> {
+    pub(crate) fn process(
+        mut self,
+        input: &mut dyn TlsInputBuffer,
+        tls: &mut Vec<u8>,
+    ) -> Result<Processed<Side, T>, Error> {
+        let mut iter = MessageIter::new(input, tls, &mut self, MessageIterMode::Handshake);
+        let early_data = match iter.next(true) {
+            Some(Ok(UnborrowedPayload::Unborrowed(range))) => Ok(Some(
+                Delocator::new(input.slice_mut())
+                    .slice_from_range(&range)
+                    .to_vec(),
+            )),
+            Some(Ok(UnborrowedPayload::Owned(_))) => Err(Error::Unreachable(
+                "decrypted early data should be borrowed",
+            )),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        };
 
-    /// Returns true if the caller should call [`Self::process_new_packets()`] as soon as possible.
-    ///
-    /// If there is pending plaintext data to read with [`Self::reader()`],
-    /// this returns false.  If your application respects this mechanism,
-    /// only one full TLS message will be buffered by rustls.
-    fn wants_read(&self) -> bool;
+        input.discard(self.common.recv.deframer.take_discard());
 
-    /// Returns true if the caller should call [`Self::write_tls()`] as soon as possible.
-    fn wants_write(&self) -> bool;
+        Ok(match early_data? {
+            Some(data) => Processed::EarlyData { conn: self, data },
+            None => Processed::Progress(self),
+        })
+    }
 
-    /// Returns an object that allows reading plaintext.
-    fn reader(&mut self) -> Reader<'_>;
+    #[doc = include_str!("../doc/exporter.md")]
+    pub fn exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
+        match self.common.is_handshaking() {
+            true => Err(Error::HandshakeNotComplete),
+            false => self.common.outputs.exporter(),
+        }
+    }
 
-    /// Returns an object that allows writing plaintext.
-    fn writer(&mut self) -> Writer<'_>;
+    /// Returns data learned during the connection.
+    pub fn side(&self) -> &Side {
+        &self.side
+    }
 
-    /// Processes any new packets from the buffer supplied in `buf`.
+    /// Returns true if the connection is currently performing the TLS handshake.
     ///
-    /// Errors from this function relate to TLS protocol errors, and
-    /// are fatal to the connection.  Future calls after an error will do
-    /// no new work and will return the same error. After an error is
-    /// received from this function, you should not continue to fill up the buffer.
-    /// However, you may call the other methods on the connection, including [`Self::writer()`],
-    /// [`Self::send_close_notify()`], and [`Self::write_tls()`]. Most likely you will want to
-    /// call [`Self::write_tls()`] to send any alerts queued by the error and then
-    /// close the underlying connection.
-    ///
-    /// Success from this function comes with some sundry state data
-    /// about the connection.
-    fn process_new_packets(&mut self, input: &mut dyn TlsInputBuffer) -> Result<IoState, Error>;
+    /// During this time, [`Self::write()`] will return an error.
+    pub fn is_handshaking(&self) -> bool {
+        self.common.is_handshaking()
+    }
+}
 
-    /// Returns an object that can derive key material from the agreed connection secrets.
+impl<Side: SideData> Connection<Side, Tcp> {
+    /// Build a [`MessageHandler`] to process messages from the `input` buffer.
     ///
-    /// See [RFC5705][] for more details on what this is for.
-    ///
-    /// This function can be called at most once per connection.
-    ///
-    /// This function will error:
-    ///
-    /// - if called prior to the handshake completing; (check with
-    ///   [`Self::is_handshaking()`] first).
-    /// - if called more than once per connection.
-    ///
-    /// [RFC5705]: https://datatracker.ietf.org/doc/html/rfc5705
-    fn exporter(&mut self) -> Result<KeyingMaterialExporter, Error>;
+    /// Any data appended to `tls` should be sent to the peer.
+    pub fn read_tls<'a, 'm>(
+        &'a mut self,
+        input: &'m mut dyn TlsInputBuffer,
+        tls: &'a mut Vec<u8>,
+    ) -> MessageHandler<'a, 'm, Side> {
+        MessageHandler::new(input, tls, self)
+    }
 
-    /// Extract secrets, so they can be used when configuring kTLS, for example.
+    /// Writes the application data from `plaintext` into TLS records and appends them to `tls`.
     ///
-    /// Should be used with care as it exposes secret key material.
-    fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error>;
+    /// Any data appended to `tls` should be sent to the peer.
+    ///
+    /// This will fail if either the handshake is not complete yet (because we don't yet have the
+    /// keys to encrypt application data) or if the send path has been closed by sending a
+    /// `close_notify` alert.
+    ///
+    /// For TLS 1.2, this also fails with [`Error::EncryptError`] if encrypting `plaintext` would
+    /// exceed the negotiated cipher suite's
+    /// [`confidentiality_limit`][crate::crypto::CipherSuiteCommon::confidentiality_limit]. In that
+    /// case, none of `plaintext` is sent; a `close_notify` alert is appended to `tls` instead.
+    ///
+    /// If the connection previously encountered a fatal error (for example, while processing
+    /// received data in [`Self::read_tls()`]), this returns that error, even if `plaintext`
+    /// is empty.
+    pub fn write(&mut self, plaintext: OutboundPlain<'_>, tls: &mut Vec<u8>) -> Result<(), Error> {
+        if let Err(err) = &self.state {
+            return Err(err.clone());
+        } else if plaintext.is_empty() {
+            return Ok(());
+        }
 
-    /// Sets a limit on the internal buffers used to buffer
-    /// unsent plaintext (prior to completing the TLS handshake)
-    /// and unsent TLS records.  This limit acts only on application
-    /// data written through [`Self::writer()`].
-    ///
-    /// By default the limit is 64KB.  The limit can be set
-    /// at any time, even if the current buffer use is higher.
-    ///
-    /// [`None`] means no limit applies, and will mean that written
-    /// data is buffered without bound -- it is up to the application
-    /// to appropriately schedule its plaintext and TLS writes to bound
-    /// memory usage.
-    ///
-    /// For illustration: `Some(1)` means a limit of one byte applies:
-    /// [`Self::writer()`] will accept only one byte, encrypt it and
-    /// add a TLS header.  Once this is sent via [`Self::write_tls()`],
-    /// another byte may be sent.
-    ///
-    /// # Internal write-direction buffering
-    /// rustls has two buffers whose size are bounded by this setting:
-    ///
-    /// ## Buffering of unsent plaintext data prior to handshake completion
-    ///
-    /// Calls to [`Self::writer()`] before or during the handshake
-    /// are buffered (up to the limit specified here).  Once the
-    /// handshake completes this data is encrypted and the resulting
-    /// TLS records are added to the outgoing buffer.
-    ///
-    /// ## Buffering of outgoing TLS records
-    ///
-    /// This buffer is used to store TLS records that rustls needs to
-    /// send to the peer.  It is used in these two circumstances:
-    ///
-    /// - by [`Self::process_new_packets()`] when a handshake or alert
-    ///   TLS record needs to be sent.
-    /// - by [`Self::writer()`] post-handshake: the plaintext is
-    ///   encrypted and the resulting TLS record is buffered.
-    ///
-    /// This buffer is emptied by [`Self::write_tls()`].
-    fn set_buffer_limit(&mut self, limit: Option<usize>);
+        self.common
+            .send
+            .send_appdata_encrypt(DataKind::Traffic(plaintext), tls)?;
 
-    /// Sets a limit on the internal buffers used to buffer decoded plaintext.
-    ///
-    /// See [`Self::set_buffer_limit()`] for more information on how limits are applied.
-    fn set_plaintext_buffer_limit(&mut self, limit: Option<usize>);
+        Ok(())
+    }
 
-    /// Sends a TLS1.3 `key_update` message to refresh a connection's keys.
+    /// Sends a TLS1.3 `key_update` message into `tls` to refresh a connection's keys.
+    ///
+    /// The main reason to call this manually is to roll keys when it is known
+    /// a connection will be idle for a long period.
+    ///
+    /// rustls implicitly and automatically refreshes traffic keys when needed
+    /// according to the selected cipher suite's cryptographic constraints.  There
+    /// is therefore no need to call this manually to avoid cryptographic keys
+    /// "wearing out".
     ///
     /// This call refreshes our encryption keys. Once the peer receives the message,
     /// it refreshes _its_ encryption and decryption keys and sends a response.
     /// Once we receive that response, we refresh our decryption keys to match.
     /// At the end of this process, keys in both directions have been refreshed.
-    ///
-    /// Note that this process does not happen synchronously: this call just
-    /// arranges that the `key_update` message will be included in the next
-    /// [`Self::write_tls()`] output.
     ///
     /// This fails with [`Error::HandshakeNotComplete`] if called before the initial
     /// handshake is complete, or if a version prior to TLS1.3 is negotiated.
@@ -165,239 +176,59 @@ pub trait Connection: Debug + Deref<Target = ConnectionOutputs> {
     /// the number of `key_update` messages allowed on a given connection to prevent
     /// denial of service.  Therefore, this should be called sparingly.
     ///
-    /// rustls implicitly and automatically refreshes traffic keys when needed
-    /// according to the selected cipher suite's cryptographic constraints.  There
-    /// is therefore no need to call this manually to avoid cryptographic keys
-    /// "wearing out".
-    ///
-    /// The main reason to call this manually is to roll keys when it is known
-    /// a connection will be idle for a long period.
-    fn refresh_traffic_keys(&mut self) -> Result<(), Error>;
-
-    /// Queues a `close_notify` warning alert to be sent in the next [`Self::write_tls`] call.
-    ///
-    /// This informs the peer that the connection is being closed.
-    ///
-    /// Does nothing if any `close_notify` or fatal alert was already sent.
-    fn send_close_notify(&mut self);
-
-    /// Returns true if the connection is currently performing the TLS handshake.
-    ///
-    /// During this time plaintext written to the connection is buffered in memory. After
-    /// [`Self::process_new_packets()`] has been called, this might start to return `false`
-    /// while the final handshake packets still need to be extracted from the connection's buffers.
-    fn is_handshaking(&self) -> bool;
-
-    /// Return the FIPS validation status of the connection.
-    ///
-    /// This is different from [`CryptoProvider::fips()`][]:
-    /// it is concerned only with cryptography, whereas this _also_ covers TLS-level
-    /// configuration that NIST recommends, as well as ECH HPKE suites if applicable.
-    ///
-    /// [`CryptoProvider::fips()`]: crate::crypto::CryptoProvider::fips()
-    fn fips(&self) -> FipsStatus;
-}
-
-/// TLS connection state with side-specific data (`Side`).
-///
-/// This is one of the core abstractions of the rustls API. It represents a single connection
-/// to a peer, and holds all the state associated with that connection. Note that it does
-/// not hold any IO objects: the application is responsible for reading and writing TLS records.
-/// If you want an object that does hold IO objects, see `rustls_util::Stream` and
-/// `rustls_util::StreamOwned`.
-///
-/// This object is generic over the `Side` type parameter, which must implement the marker trait
-/// [`SideData`]. This is used to store side-specific data.
-pub(crate) struct ConnectionCommon<Side: SideData> {
-    pub(crate) core: ConnectionCore<Side>,
-    buffers: Buffers,
-}
-
-impl<Side: SideData> ConnectionCommon<Side> {
-    pub(crate) fn new(core: ConnectionCore<Side>) -> Self {
-        Self {
-            core,
-            buffers: Buffers::new(),
-        }
+    /// rustls only allows one outstanding request at a time; this function succeeds
+    /// but sends nothing if a request is already in-flight.
+    pub fn refresh_traffic_keys(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+        self.common
+            .send
+            .refresh_traffic_keys(tls)
     }
 
-    #[inline]
-    pub(crate) fn process_new_packets(
-        &mut self,
-        input: &mut dyn TlsInputBuffer,
-    ) -> Result<IoState, Error> {
-        if input.has_seen_eof() {
-            self.buffers.has_seen_eof = true;
-        } else if self
-            .buffers
-            .received_plaintext
-            .is_full()
-        {
-            return Err(ApiMisuse::ReceivedPlaintextBufferFull.into());
-        }
-
-        let mut iter = MessageIter::new(input, None, &mut self.core);
-        while let Some(result) = iter.next() {
-            let payload = result?.reborrow(&Delocator::new(iter.input().slice_mut()));
-            self.buffers
-                .received_plaintext
-                .append(payload.into_vec());
-        }
-
-        input.discard(
-            self.core
-                .common
-                .recv
-                .deframer
-                .take_discard(),
-        );
-
-        // Release unsent buffered plaintext.
-        if self.send.may_send_application_data
-            && !self
-                .buffers
-                .sendable_plaintext
-                .is_empty()
-        {
-            self.core
-                .common
-                .send
-                .send_buffered_plaintext(&mut self.buffers.sendable_plaintext);
-        }
-
-        Ok(IoState::new(
-            &self.core.common.send,
-            &self.core.common.recv,
-            &self.buffers,
-        ))
+    /// Split a post-handshake connection into a [`SplitConnection`].
+    ///
+    /// This allows the two directions (transmit and receive) of the connection to be progressed
+    /// separately (including by different threads, which would allow dedicating a CPU core for each
+    /// direction rather than one per connection; this can dramatically improve performance for
+    /// full-duplex protocols).
+    ///
+    /// It also separates out the [`ConnectionOutputs`] which gives the application direct control
+    /// of how long this is kept.
+    ///
+    /// This fails if the handshake is not complete. Check with [`Connection::is_handshaking()`].
+    #[cfg(feature = "std")]
+    pub fn split(self) -> Result<SplitConnection<Side>, Error> {
+        SplitConnection::try_from(self)
     }
 
-    pub(crate) fn wants_read(&self) -> bool {
-        // We want to read more data all the time, except when we have unprocessed plaintext.
-        // This provides back-pressure to the TCP buffers. We also don't want to read more after
-        // the peer has sent us a close notification.
-        //
-        // In the handshake case we don't have readable plaintext before the handshake has
-        // completed, but also don't want to read if we still have sendable tls.
-        self.buffers
-            .received_plaintext
-            .is_empty()
-            && !self.recv.has_received_close_notify
-            && (self.send.may_send_application_data || self.send.sendable_tls.is_empty())
-    }
-
-    pub(crate) fn exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
-        self.core.exporter()
+    #[doc = include_str!("../doc/early_exporter.md")]
+    pub fn early_exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
+        self.common.early_exporter()
     }
 
     /// Extract secrets, so they can be used when configuring kTLS, for example.
+    ///
     /// Should be used with care as it exposes secret key material.
-    pub(crate) fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
-        self.core.dangerous_extract_secrets()
-    }
-
-    pub(crate) fn set_buffer_limit(&mut self, limit: Option<usize>) {
-        self.buffers
-            .sendable_plaintext
-            .set_limit(limit);
-        self.send.sendable_tls.set_limit(limit);
-    }
-
-    pub(crate) fn set_plaintext_buffer_limit(&mut self, limit: Option<usize>) {
-        self.buffers
-            .received_plaintext
-            .set_limit(limit);
-    }
-
-    pub(crate) fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
-        self.core
-            .common
-            .send
-            .refresh_traffic_keys()
-    }
-
-    pub(crate) fn split(self) -> Result<SplitConnection<Side>, Error> {
-        // `SplitConnection` cannot be used to progress a handshake.
-        if self.is_handshaking() {
-            return Err(ApiMisuse::SplitDuringHandshake.into());
-        }
-
-        // We are about to drop `Buffers`
-        if !self.buffers.is_empty() {
-            return Err(ApiMisuse::SplitWithPendingBuffers.into());
-        }
-
-        SplitConnection::try_from(self.core)
-    }
-}
-
-impl<Side: SideData> ConnectionCommon<Side> {
-    /// Returns an object that allows reading plaintext.
-    pub(crate) fn reader(&mut self) -> Reader<'_> {
-        let common = &mut self.core.common;
-        let has_received_close_notify = common.recv.has_received_close_notify;
-        Reader {
-            received_plaintext: &mut self.buffers.received_plaintext,
-            // Are we done? i.e., have we processed all received messages, and received a
-            // close_notify to indicate that no new messages will arrive?
-            has_received_close_notify,
-            has_seen_eof: self.buffers.has_seen_eof,
-        }
-    }
-
-    /// Returns an object that allows writing plaintext.
-    pub(crate) fn writer(&mut self) -> Writer<'_> {
-        Writer::new(self)
-    }
-
-    pub(crate) fn write_tls(&mut self, wr: &mut dyn io::Write) -> Result<usize, io::Error> {
-        self.send.sendable_tls.write_to(wr)
-    }
-}
-
-impl<Side: SideData> Deref for ConnectionCommon<Side> {
-    type Target = CommonState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.core.common
-    }
-}
-
-impl<Side: SideData> DerefMut for ConnectionCommon<Side> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.core.common
-    }
-}
-
-pub(crate) struct ConnectionCore<Side: SideData> {
-    pub(crate) state: Result<Side::State, Error>,
-    pub(crate) side: Side::Data,
-    pub(crate) common: CommonState,
-}
-
-impl<Side: SideData> ConnectionCore<Side> {
-    pub(crate) fn new(state: Side::State, side: Side::Data, common: CommonState) -> Self {
-        Self {
-            state: Ok(state),
-            side,
-            common,
-        }
-    }
-
-    pub(crate) fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
+    ///
+    /// All TLS data previously written into caller-provided buffers must be sent to the peer before
+    /// calling this function.
+    ///
+    /// This fails with [`ApiMisuse::KernelConnectionWithPendingSendData`] if the
+    /// connection has pending data to send, which would otherwise be lost.
+    /// Write out that pending data before calling this function.
+    pub fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
         Ok(self
             .dangerous_into_kernel_connection()?
             .0)
     }
 
     pub(crate) fn dangerous_into_kernel_connection(
-        mut self,
+        self,
     ) -> Result<(ExtractedSecrets, KernelConnection<Side>), Error> {
         if self.common.is_handshaking() {
             return Err(Error::HandshakeNotComplete);
         }
         Self::from_parts_into_kernel_connection(
-            &mut self.common.send,
+            self.common.send,
             self.common.recv,
             self.common.outputs,
             self.state?,
@@ -405,19 +236,20 @@ impl<Side: SideData> ConnectionCore<Side> {
     }
 
     pub(crate) fn from_parts_into_kernel_connection(
-        send: &mut SendPath,
+        send: SendPath,
         recv: ReceivePath,
         outputs: ConnectionOutputs,
         state: Side::State,
     ) -> Result<(ExtractedSecrets, KernelConnection<Side>), Error> {
-        if !send.sendable_tls.is_empty() {
-            return Err(ApiMisuse::SecretExtractionWithPendingSendableData.into());
+        // a queued key_update response has consumed a send sequence number so
+        // discarding it would leave the extracted secrets ahead of what the
+        // peer receives.
+        if send.has_queued_key_update() {
+            return Err(ApiMisuse::KernelConnectionWithPendingSendData.into());
         }
 
         let read_seq = recv.decrypt_state.read_seq();
-        let write_seq = send.encrypt_state.write_seq();
-
-        let tls13_key_schedule = send.tls13_key_schedule.take();
+        let (write_seq, tls13_key_schedule) = send.export()?;
 
         let (secrets, state) = state.into_external_state(&tls13_key_schedule)?;
         let secrets = ExtractedSecrets {
@@ -429,249 +261,324 @@ impl<Side: SideData> ConnectionCore<Side> {
         Ok((secrets, external))
     }
 
-    pub(crate) fn exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
-        match self.common.exporter.take() {
-            Some(inner) => Ok(KeyingMaterialExporter { inner }),
-            None if self.common.is_handshaking() => Err(Error::HandshakeNotComplete),
-            None => Err(ApiMisuse::ExporterAlreadyUsed.into()),
-        }
-    }
-
-    pub(crate) fn early_exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
-        match self.common.early_exporter.take() {
-            Some(inner) => Ok(KeyingMaterialExporter { inner }),
-            None => Err(ApiMisuse::ExporterAlreadyUsed.into()),
-        }
+    /// Writes a `close_notify` warning alert into `tls`.
+    ///
+    /// This informs the peer that the connection is being closed.
+    ///
+    /// Does nothing if any `close_notify` or fatal alert was already sent.
+    pub fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+        self.common.send_close_notify(tls)
     }
 }
 
-impl ConnectionCore<ServerSide> {
+impl<T: Transport> Connection<ClientSide, T> {
+    /// Returns the number of TLS1.3 tickets that have been received.
+    pub fn tls13_tickets_received(&self) -> u32 {
+        self.common.recv.tls13_tickets_received
+    }
+}
+
+impl<T: Transport> Connection<ServerSide, T> {
     pub(crate) fn accepted(
         &mut self,
         choose: Box<ChooseConfig>,
         exts: ServerExtensionsInput,
-        quic: Option<&mut dyn QuicOutput>,
         config: Arc<ServerConfig>,
+        tls: &mut Vec<u8>,
     ) -> Result<(), Error> {
         self.common
             .send
             .set_max_fragment_size(config.max_fragment_size)?;
-        self.common.fips = config.fips();
+        self.common.outputs.fips = config.fips();
 
         let mut output = SideCommonOutput {
             side: &mut self.side,
-            quic,
+            quic: self.transport.quic(),
             common: &mut self.common,
+            tls,
         };
 
         self.state = Ok(choose.use_config(config, exts, &mut output)?);
         Ok(())
     }
-}
 
-/// Common items for buffered, std::io-using connections.
-pub(crate) struct Buffers {
-    pub(crate) received_plaintext: ChunkVecBuffer,
-    pub(crate) sendable_plaintext: ChunkVecBuffer,
-    pub(crate) has_seen_eof: bool,
-}
-
-impl Buffers {
-    fn new() -> Self {
-        Self {
-            received_plaintext: ChunkVecBuffer::new(Some(DEFAULT_RECEIVED_PLAINTEXT_LIMIT)),
-            sendable_plaintext: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
-            has_seen_eof: false,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.received_plaintext.is_empty() && self.sendable_plaintext.is_empty()
-    }
-}
-
-/// A structure that implements [`std::io::Read`] for reading plaintext.
-pub struct Reader<'a> {
-    pub(super) received_plaintext: &'a mut ChunkVecBuffer,
-    pub(super) has_received_close_notify: bool,
-    pub(super) has_seen_eof: bool,
-}
-
-impl<'a> Reader<'a> {
-    /// Check the connection's state if no bytes are available for reading.
-    fn check_no_bytes_state(&self) -> io::Result<()> {
-        match (self.has_received_close_notify, self.has_seen_eof) {
-            // cleanly closed; don't care about TCP EOF: express this as Ok(0)
-            (true, _) => Ok(()),
-            // unclean closure
-            (false, true) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                UNEXPECTED_EOF_MESSAGE,
-            )),
-            // connection still going, but needs more data: signal `WouldBlock` so that
-            // the caller knows this
-            (false, false) => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-
-    /// Obtain a chunk of plaintext data received from the peer over this TLS connection.
+    /// Set the resumption data to embed in future resumption tickets supplied to the client.
     ///
-    /// This method consumes `self` so that it can return a slice whose lifetime is bounded by
-    /// the [`Connection`] that created this [`Reader`].
-    pub fn into_first_chunk(self) -> io::Result<&'a [u8]> {
-        match self.received_plaintext.chunk() {
-            Some(chunk) => Ok(chunk),
-            None => {
-                self.check_no_bytes_state()?;
-                Ok(&[])
-            }
+    /// Defaults to the empty byte string. Must be less than 2^15 bytes to allow room for other
+    /// data. Should be called before the `ClientHello` is fully processed to ensure all transmitted
+    /// resumption tickets are affected (it returns [`ApiMisuse::ResumptionDataProvidedTooLate`]
+    /// otherwise.)
+    ///
+    /// Integrity will be assured by rustls, but the data will be visible to the client. If secrecy
+    /// from the client is desired, encrypt the data separately.
+    pub fn set_resumption_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        check_resumption_data(data)?;
+        match &mut self.state {
+            Ok(st) => st.set_resumption_data(data),
+            Err(e) => Err(e.clone()),
         }
     }
 }
 
-impl Read for Reader<'_> {
-    /// Obtain plaintext data received from the peer over this TLS connection.
-    ///
-    /// If the peer closes the TLS session cleanly, this returns `Ok(0)`  once all
-    /// the pending data has been read. No further data can be received on that
-    /// connection, so the underlying TCP connection should be half-closed too.
-    ///
-    /// If the peer closes the TLS session uncleanly (a TCP EOF without sending a
-    /// `close_notify` alert) this function returns a `std::io::Error` of type
-    /// `ErrorKind::UnexpectedEof` once any pending data has been read.
-    ///
-    /// Note that support for `close_notify` varies in peer TLS libraries: many do not
-    /// support it and uncleanly close the TCP connection (this might be
-    /// vulnerable to truncation attacks depending on the application protocol).
-    /// This means applications using rustls must both handle EOF
-    /// from this function, *and* unexpected EOF of the underlying TCP connection.
-    ///
-    /// If there are no bytes to read, this returns `Err(ErrorKind::WouldBlock.into())`.
-    ///
-    /// You may learn the number of bytes available at any time by inspecting
-    /// the return of [`Connection::process_new_packets()`].
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = self.received_plaintext.read(buf);
-        if len > 0 || buf.is_empty() {
-            return Ok(len);
-        }
+fn check_resumption_data(data: &[u8]) -> Result<(), Error> {
+    if data.len() >= (1 << 15) {
+        return Err(ApiMisuse::ResumptionDataTooLarge.into());
+    }
+    Ok(())
+}
 
-        self.check_no_bytes_state()
-            .map(|()| len)
+impl<Side: SideData> Connection<Side, Tcp> {
+    fn into_handshake(self) -> Result<Side::Handshake, Error> {
+        Side::Handshake::try_from(Processed::Progress(self))
     }
 }
 
-impl BufRead for Reader<'_> {
-    /// Obtain a chunk of plaintext data received from the peer over this TLS connection.
-    /// This reads the same data as [`Reader::read()`], but returns a reference instead of
-    /// copying the data.
-    ///
-    /// The caller should call [`Reader::consume()`] afterward to advance the buffer.
-    ///
-    /// See [`Reader::into_first_chunk()`] for a version of this function that returns a
-    /// buffer with a longer lifetime.
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        Reader {
-            // reborrow
-            received_plaintext: self.received_plaintext,
-            ..*self
-        }
-        .into_first_chunk()
-    }
+impl<S: SideData, T: Transport> fmt::Debug for Connection<S, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            state: _,
+            side,
+            common,
+            transport: _,
+        } = self;
 
-    fn consume(&mut self, amt: usize) {
-        self.received_plaintext
-            .consume_first_chunk(amt)
+        f.debug_struct("Connection")
+            .field("side", side)
+            .field("common", common)
+            .finish_non_exhaustive()
     }
 }
 
-const UNEXPECTED_EOF_MESSAGE: &str = "peer closed connection without sending TLS close_notify: \
-https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+impl<Side: SideData, T: Transport> Deref for Connection<Side, T> {
+    type Target = CommonState;
 
-/// A structure that implements [`std::io::Write`] for writing plaintext.
-pub struct Writer<'a> {
-    sink: &'a mut dyn PlaintextSink,
-}
-
-impl<'a> Writer<'a> {
-    /// Create a new Writer.
-    ///
-    /// This is not an external interface.  Get one of these objects
-    /// from [`Connection::writer()`].
-    pub(crate) fn new(sink: &'a mut dyn PlaintextSink) -> Self {
-        Writer { sink }
+    fn deref(&self) -> &Self::Target {
+        &self.common
     }
 }
 
-impl io::Write for Writer<'_> {
-    /// Send the plaintext `buf` to the peer, encrypting and authenticating it.
-    ///
-    /// Once this function succeeds you should call [`Connection::write_tls()`] which will output
-    /// the corresponding TLS records.
-    ///
-    /// This function buffers plaintext sent before the TLS handshake completes, and sends it as soon
-    /// as it can.  See [`Connection::set_buffer_limit()`] to control the size of this buffer.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sink.write(buf)
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.sink.write_vectored(bufs)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.sink.flush()
-    }
-}
-
-/// Internal trait implemented by the [`ServerConnection`]/[`ClientConnection`]
-/// allowing them to be the subject of a [`Writer`].
+/// Driver for handling messages from the [`TlsInputBuffer`].
 ///
-/// [`ServerConnection`]: crate::ServerConnection
-/// [`ClientConnection`]: crate::ClientConnection
-pub(crate) trait PlaintextSink {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize>;
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize>;
-    fn flush(&mut self) -> io::Result<()>;
+/// Must be driven to completion to make progress, by calling either [`Self::handle_all()`] or
+/// repeatedly calling [`Self::next_payload()`] until it returns `None`.
+///
+/// Backpressure is provided by the [`TlsInputBuffer`] implementation. When using a [`VecInput`]
+/// buffer, [`VecInput::read()`] will not ingest more data once the internal buffer is full.
+#[must_use]
+pub struct MessageHandler<'a, 'm, Side: SideData> {
+    iter: MessageIter<'a, 'm, Side, SendPath>,
+    done: bool,
 }
 
-impl<Side: SideData> PlaintextSink for ConnectionCommon<Side> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let len = self
-            .core
-            .common
-            .send
-            .buffer_plaintext(buf.into(), &mut self.buffers.sendable_plaintext);
-        self.send.maybe_refresh_traffic_keys();
-        Ok(len)
+impl<'a, 'm, Side: SideData> MessageHandler<'a, 'm, Side> {
+    pub(crate) fn new(
+        input: &'m mut dyn TlsInputBuffer,
+        tls: &'a mut Vec<u8>,
+        conn: &'a mut Connection<Side, impl Transport>,
+    ) -> Self {
+        Self {
+            iter: MessageIter::new(input, tls, conn, MessageIterMode::All),
+            done: false,
+        }
+    }
+}
+
+impl<'a, 'm, Side: SideData> MessageHandler<'a, 'm, Side> {
+    /// Handles all complete messages from the input buffer.
+    ///
+    /// Writes any plaintext application data from the input into `buf`, and returns the I/O
+    /// state of the connection after processing the last message. If an error is returned,
+    /// the connection is in a fatal error state and no further progress can be made. After
+    /// an error is received from this function, you should not continue to fill up the buffer.
+    ///
+    /// However, you may call the other methods on the connection, including
+    /// [`Connection::send_close_notify()`]. Any alert produced by the error will have
+    /// been appended to the `tls` buffer; most likely you will want to send that data
+    /// to the peer and then close the underlying connection.
+    pub fn handle_all(mut self, buf: &mut Vec<u8>) -> Result<IoState, Error> {
+        while let Some(result) = self.next_payload() {
+            buf.extend_from_slice(result?.bytes());
+        }
+
+        Ok(self.state())
     }
 
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let payload_owner: Vec<&[u8]>;
-        let payload = match bufs.len() {
-            0 => return Ok(0),
-            1 => OutboundPlain::Single(bufs[0].deref()),
-            _ => {
-                payload_owner = bufs
-                    .iter()
-                    .map(|io_slice| io_slice.deref())
-                    .collect();
+    /// Yields the first payload of plaintext application data from the input buffer.
+    ///
+    /// Should be called repeatedly until it returns `None`, at which point the input buffer no
+    /// longer contains any complete messages and should be refilled by the application.
+    ///
+    /// Early ("0-RTT") data received by a server while the handshake is still in progress
+    /// is not yielded here; it is only available from
+    /// [`next_early_data()`][MessageHandler::next_early_data] and is dropped if
+    /// encountered by this method.
+    pub fn next_payload(&mut self) -> Option<Result<Payload<'_>, Error>> {
+        if self.done {
+            return None;
+        }
 
-                OutboundPlain::new(&payload_owner)
+        let Some(result) = self.iter.next(false) else {
+            self.done = true;
+            return None;
+        };
+
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.done = true;
+                return Some(Err(err));
             }
         };
-        let len = self
-            .core
-            .common
-            .send
-            .buffer_plaintext(payload, &mut self.buffers.sendable_plaintext);
-        self.send.maybe_refresh_traffic_keys();
-        Ok(len)
+
+        Some(Ok(
+            payload.reborrow(&Delocator::new(self.iter.input.slice_mut()))
+        ))
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    /// The I/O state of the connection after processing the last message.
+    pub fn state(self) -> IoState {
+        IoState::new(self.iter.recv)
     }
+}
+
+impl<'a, 'm> MessageHandler<'a, 'm, ServerSide> {
+    /// Yields the next payload application data received from the client.
+    ///
+    /// Early data is only received during the handshake, from clients resuming an earlier
+    /// session, and only if the connection was configured with a non-zero
+    /// [`ServerConfig::max_early_data_size`][crate::ServerConfig::max_early_data_size].
+    ///
+    /// **Beware** that early data is subject to replay by an attacker; see [RFC 8446
+    /// appendix E.5][] for more detail.
+    ///
+    /// Call this until it returns `None` before processing regular application data with
+    /// [`next_payload()`][MessageHandler::next_payload] or
+    /// [`handle_all()`][MessageHandler::handle_all]: early data encountered by those
+    /// methods is dropped.
+    ///
+    /// `None` means no early data is currently available: the early data phase may have
+    /// ended, or processing may require further input.
+    ///
+    /// If this yields an error, stop calling it: the same error will also be reported by
+    /// [`next_payload()`][MessageHandler::next_payload] and
+    /// [`handle_all()`][MessageHandler::handle_all], so it can be ignored here.
+    ///
+    /// [RFC 8446 appendix E.5]: https://www.rfc-editor.org/info/rfc8446#appendix-E.5
+    pub fn next_early_data(&mut self) -> Option<Result<Payload<'_>, Error>> {
+        if self.done {
+            return None;
+        }
+
+        if let Ok(state) = &self.iter.state {
+            if state.is_traffic() {
+                return None; // early data phase has ended
+            }
+        }
+
+        // Not marking the handler as done: traffic data may still follow in the input buffer.
+        let result = self.iter.next(true)?;
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(err) => return Some(Err(err)),
+        };
+
+        Some(Ok(
+            payload.reborrow(&Delocator::new(self.iter.input.slice_mut()))
+        ))
+    }
+}
+
+impl<'a, 'm, Side: SideData + private::Side> Drop for MessageHandler<'a, 'm, Side> {
+    fn drop(&mut self) {
+        let MessageIter { input, recv, .. } = &mut self.iter;
+        input.discard(recv.deframer.take_discard());
+    }
+}
+
+impl<S: SideData> fmt::Debug for MessageHandler<'_, '_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageHandler")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+/// More data needs to be supplied to make progress.
+///
+/// Provide the data to [`Self::process()`].
+pub struct NeedsInput<Side: SideData>(pub(crate) Connection<Side, Tcp>);
+
+impl<Side: SideData> NeedsInput<Side> {
+    pub(crate) fn new(inner: Connection<Side, Tcp>) -> Self {
+        Self(inner)
+    }
+
+    /// Progress the handshake by receiving further data.
+    ///
+    /// The data is obtained via `input`.  Any output produced is appended to `tls` and
+    /// should be sent to the peer (including if this function returns an error, because
+    /// `tls` may contain an alert.)
+    ///
+    /// An error from this function is otherwise fatal to the connection, as it consumes
+    /// the [`NeedsInput`] object.
+    ///
+    /// On success, this returns a handshake object specifying what to do to progress
+    /// the connection.  If this contains another [`NeedsInput`] object then obtaining more
+    /// input (eg, from a socket or other source) is certainly necessary.
+    pub fn process(
+        self,
+        input: &mut dyn TlsInputBuffer,
+        tls: &mut Vec<u8>,
+    ) -> Result<Side::Handshake, Error> {
+        Side::Handshake::try_from(self.0.process(input, tls)?)
+    }
+
+    #[doc = include_str!("../doc/early_exporter.md")]
+    pub fn early_exporter(&mut self) -> Result<KeyingMaterialExporter, Error> {
+        self.0.common.early_exporter()
+    }
+}
+
+impl<S: SideData> fmt::Debug for NeedsInput<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NeedsInput")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Dynamically-dispatched state machine, to maintain static unreachability of
+/// per-protocol-version code.
+pub(crate) trait State<Side: SideData>: Send + Sync {
+    /// Advance the state machine using `input` and emitting data to `output`.
+    fn handle<'m>(
+        self: Box<Self>,
+        input: Input<'m>,
+        output: &mut dyn Output<'m>,
+    ) -> Result<Side::State, Error>;
+
+    fn is_traffic(&self) -> bool {
+        false
+    }
+
+    fn handle_decrypt_error(&mut self) {}
+
+    fn into_external_state(
+        self: Box<Self>,
+        _send_keys: &Option<Box<KeyScheduleTrafficSend>>,
+    ) -> Result<(PartiallyExtractedSecrets, Box<dyn KernelState + 'static>), Error> {
+        Err(Error::HandshakeNotComplete)
+    }
+}
+
+/// Trait to maintain static unreachablity of per-protocol-version code.
+pub(crate) trait VerifySidePeerIdentity<Side: SideData>: Send + Sync {
+    fn presented_identity(&self) -> Result<Side::PeerIdentity<'_>, Error>;
+    fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error>;
+    fn continue_with(
+        self: Box<Self>,
+        verified: VerifiedIdentity<'static>,
+        output: &mut dyn Output<'_>,
+    ) -> Result<Side::State, Error>;
 }
 
 /// An object of this type can export keying material.
@@ -688,14 +595,14 @@ impl KeyingMaterialExporter {
     /// by the function and returned via the Ok result to ensure no key
     /// material leaks if the function fails.
     ///
-    /// See [RFC5705][] for more details on what this does and is for.  In
+    /// See [RFC 5705][] for more details on what this does and is for.  In
     /// other libraries this is often named `SSL_export_keying_material()`
     /// or `SslExportKeyingMaterial()`.
     ///
     /// This function is not meaningful if `output.len()` is zero and will
     /// return an error in that case.
     ///
-    /// [RFC5705]: https://datatracker.ietf.org/doc/html/rfc5705
+    /// [RFC 5705]: https://www.rfc-editor.org/info/rfc5705
     pub fn derive<T: AsMut<[u8]>>(
         &self,
         label: &[u8],
@@ -712,7 +619,7 @@ impl KeyingMaterialExporter {
     }
 }
 
-impl Debug for KeyingMaterialExporter {
+impl fmt::Debug for KeyingMaterialExporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyingMaterialExporter")
             .finish_non_exhaustive()
@@ -721,7 +628,7 @@ impl Debug for KeyingMaterialExporter {
 
 /// This trait is for any object that can export keying material.
 ///
-/// The terminology comes from [RFC5705](https://datatracker.ietf.org/doc/html/rfc5705)
+/// The terminology comes from [RFC 5705](https://www.rfc-editor.org/info/rfc5705)
 /// but doesn't really involve "exporting" key material (in the usual meaning of "export"
 /// -- of moving an artifact from one domain to another) but is best thought of as key
 /// diversification using an existing secret.  That secret is implicit in this interface,
@@ -754,43 +661,25 @@ impl ConnectionRandoms {
     }
 }
 
-/// Values of this structure are returned from [`Connection::process_new_packets()`]
-/// and tell the caller the current I/O state of the TLS connection.
+/// Describes the current I/O state of a TLS connection.
+///
+/// Values of this structure are returned from operations on [`MessageHandler`]s.
 #[derive(Debug, Eq, PartialEq)]
 pub struct IoState {
-    tls_bytes_to_write: usize,
-    plaintext_bytes_to_read: usize,
     peer_has_closed: bool,
 }
 
 impl IoState {
-    pub(crate) fn new(send: &SendPath, recv: &ReceivePath, buffers: &Buffers) -> Self {
+    pub(crate) fn new(recv: &ReceivePath) -> Self {
         Self {
-            tls_bytes_to_write: send.sendable_tls.len(),
-            plaintext_bytes_to_read: buffers.received_plaintext.len(),
             peer_has_closed: recv.has_received_close_notify,
         }
-    }
-
-    /// How many bytes could be written by [`Connection::write_tls()`] if called right now.
-    ///
-    /// A non-zero value implies [`CommonState::wants_write()`].
-    pub fn tls_bytes_to_write(&self) -> usize {
-        self.tls_bytes_to_write
-    }
-
-    /// How many plaintext bytes could be obtained via [`std::io::Read`] without further I/O.
-    pub fn plaintext_bytes_to_read(&self) -> usize {
-        self.plaintext_bytes_to_read
     }
 
     /// True if the peer has sent us a close_notify alert.
     ///
     /// This is the TLS mechanism to securely half-close a TLS connection, and signifies that
     /// the peer will not send any further data on this connection.
-    ///
-    /// This is also signalled via returning `Ok(0)` from [`std::io::Read`], after all the
-    /// received bytes have been retrieved.
     pub fn peer_has_closed(&self) -> bool {
         self.peer_has_closed
     }
@@ -800,10 +689,11 @@ pub(crate) struct SideCommonOutput<'a, 'q> {
     pub(crate) side: &'a mut dyn SideOutput,
     pub(crate) quic: Option<&'q mut dyn QuicOutput>,
     pub(crate) common: &'a mut CommonState,
+    pub(crate) tls: &'a mut Vec<u8>,
 }
 
 impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {
-    fn emit(&mut self, ev: Event<'_>) {
+    fn emit(&mut self, ev: Event) {
         self.side.emit(ev);
     }
 
@@ -815,13 +705,16 @@ impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {
         self.common.outputs.handle(ev);
     }
 
-    fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) {
+    fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) -> Result<(), Error> {
         match self.quic() {
-            Some(quic) => quic.send_msg(m, must_encrypt),
+            Some(quic) => {
+                quic.send_msg(m, must_encrypt);
+                Ok(())
+            }
             None => self
                 .common
                 .send
-                .send_msg(m, must_encrypt),
+                .send_msg(m, must_encrypt, self.tls),
         }
     }
 
@@ -850,30 +743,45 @@ impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {
     }
 }
 
-/// Data specific to the peer's side (client or server).
+/// Data specific to our side of the connection (client or server).
 #[expect(private_bounds)]
-pub trait SideData: private::Side {}
+pub trait SideData: SideOutput + fmt::Debug + private::Side + Sized + 'static {
+    /// Type representing an in-progress TCP handshake.
+    type Handshake: TryFrom<Processed<Self, Tcp>, Error = Error>;
+    /// Type representing an in-progress QUIC handshake.
+    type QuicHandshake: quic::FromConn<Self>;
+
+    /// Type representing the peer's identity.
+    type PeerIdentity<'a>;
+}
 
 pub(crate) mod private {
     use super::*;
 
-    pub(crate) trait Side: Debug {
-        /// Data storage type.
-        type Data: SideOutput;
+    pub(crate) trait Side: fmt::Debug {
         /// State machine type.
         type State: StateMachine;
     }
 
     pub(crate) trait SideOutput {
-        fn emit(&mut self, ev: Event<'_>);
+        fn emit(&mut self, ev: Event);
     }
 }
 
 use private::SideOutput;
 
 pub(crate) trait StateMachine: Sized {
+    /// Advance the state machine using `input` and emitting data to `output`.
     fn handle<'m>(self, input: Input<'m>, output: &mut dyn Output<'m>) -> Result<Self, Error>;
+
+    /// Return true if the current state requires input to be provided via `handle()`.
     fn wants_input(&self) -> bool;
+
+    /// Advance the state machine using no input, emitting data to `output`.
+    ///
+    /// This should return `Ok(self)` if the current state requires input.
+    fn handle_without_input(self, output: &mut dyn Output<'_>) -> Result<Self, Error>;
+
     fn is_traffic(&self) -> bool;
     fn handle_decrypt_error(&mut self);
     fn into_external_state(
@@ -882,4 +790,11 @@ pub(crate) trait StateMachine: Sized {
     ) -> Result<(PartiallyExtractedSecrets, Box<dyn KernelState + 'static>), Error>;
 }
 
-const DEFAULT_RECEIVED_PLAINTEXT_LIMIT: usize = 16 * 1024;
+/// When to take action to avoid sequence space exhaustion.
+///
+/// This gives a margin in which any action can have an effect, prior to `SEQ_HARD_LIMIT`
+/// being reached.
+const SEQ_SOFT_LIMIT: u64 = u64::MAX - 0xffff;
+
+/// When to refuse further encryptions.
+const SEQ_HARD_LIMIT: u64 = u64::MAX - 1;

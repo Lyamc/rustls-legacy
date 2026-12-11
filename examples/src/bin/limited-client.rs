@@ -1,4 +1,4 @@
-//! limitedclient: This example demonstrates usage of ClientConfig building
+//! limited-client: This example demonstrates usage of ClientConfig building
 //! so that unused cryptography in rustls can be discarded by the linker.  You can
 //! observe using `nm` that the binary of this program does not contain any AES code.
 
@@ -27,13 +27,21 @@ fn main() {
     );
 
     let server_name = "www.rust-lang.org".try_into().unwrap();
+    let mut output = Vec::new();
     let mut conn = config
         .connect(server_name)
-        .build()
+        .build(&mut output)
         .unwrap();
     let mut sock = TcpStream::connect("www.rust-lang.org:443").unwrap();
     let mut input = VecInput::default();
-    let mut tls = Stream::new(&mut input, &mut conn, &mut sock);
+    let mut received_plaintext = Vec::new();
+    let mut tls = Stream::new(
+        &mut input,
+        &mut received_plaintext,
+        &mut output,
+        &mut conn,
+        &mut sock,
+    );
     tls.write_all(
         concat!(
             "GET / HTTP/1.1\r\n",
@@ -45,16 +53,13 @@ fn main() {
         .as_bytes(),
     )
     .unwrap();
+
     let ciphersuite = tls
         .conn
         .negotiated_cipher_suite()
         .unwrap();
-    writeln!(
-        &mut std::io::stderr(),
-        "Current ciphersuite: {:?}",
-        ciphersuite.suite()
-    )
-    .unwrap();
+    eprintln!("Current ciphersuite: {:?}", ciphersuite.suite());
+
     let mut plaintext = Vec::new();
     tls.read_to_end(&mut plaintext).unwrap();
     stdout().write_all(&plaintext).unwrap();
